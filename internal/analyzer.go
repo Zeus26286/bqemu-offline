@@ -1137,11 +1137,10 @@ type parsedScript struct {
 
 // isScriptControlStmt reports whether stmt is one of the procedural-
 // language statements that AnalyzeStatementFromParserAST refuses
-// because they are not subclasses of ResolvedStatement (they are
-// handled by the upstream Script executor instead). The driver
-// accepts them as no-ops so the procedural-language reference at
-// docs.cloud.google.com/bigquery/docs/reference/standard-sql/
-// procedural-language flows through end-to-end.
+// because they are not subclasses of ResolvedStatement. The control-
+// flow ones among them (see isScriptFlowStmt) are interpreted by the
+// driver in script_control.go; RAISE / RETURN / CALL are accepted as
+// no-ops.
 func isScriptControlStmt(stmt googlesql.ASTStatementNode) bool {
 	switch stmt.(type) {
 	case *googlesql.ASTIfStatement,
@@ -1578,77 +1577,102 @@ func (a *Analyzer) Analyze(ctx context.Context, conn *Conn, query string, args [
 		return nil, err
 	}
 	declared := map[string]bool{}
+	sb := &scriptBuilder{a: a, conn: conn, query: query, funcMap: funcMap, tvfMap: tvfMap, inScript: len(parsed.stmts) > 1, keep: parsed}
 	for i, stmt := range parsed.stmts {
-		stmtArgs := stmtArgsList[i]
-		env := scriptEnv{funcMap: funcMap, tvfMap: tvfMap, args: stmtArgs}
-		switch s := stmt.(type) {
-		case *googlesql.ASTVariableDeclaration:
-			action, err := a.newDeclareAction(s, query, declared, env)
-			if err != nil {
-				return nil, err
-			}
-			actionFuncs = append(actionFuncs, func() (StmtAction, error) { return action, nil })
-			continue
-		case *googlesql.ASTSingleAssignment:
-			action, err := a.newAssignmentAction(s, query, env)
-			if err != nil {
-				return nil, err
-			}
-			actionFuncs = append(actionFuncs, func() (StmtAction, error) { return action, nil })
-			continue
-		case *googlesql.ASTAssignmentFromStruct:
-			action, err := a.newStructAssignmentAction(s, query, env)
-			if err != nil {
-				return nil, err
-			}
-			actionFuncs = append(actionFuncs, func() (StmtAction, error) { return action, nil })
-			continue
+		actionFunc, err := sb.actionFunc(ctx, stmt, stmtArgsList[i], declared)
+		if err != nil {
+			return nil, err
 		}
-		// Script-level control-flow AST nodes (IF / WHILE / LOOP /
-		// REPEAT / FOR IN / CASE / RAISE / BREAK / CONTINUE / RETURN
-		// / CALL) are not subclasses of ResolvedStatement, so the
-		// analyzer's AnalyzeStatementFromParserAST entry point
-		// refuses them with "Statement not supported". Recognise
-		// them at the parser-AST level and accept as no-ops so the
-		// driver's surface stays consistent with BigQuery's
-		// procedural-language reference — the body still has to
-		// parse, just nothing happens at execution.
-		if isScriptControlStmt(stmt) {
-			actionFuncs = append(actionFuncs, func() (StmtAction, error) {
-				return &NoopStmtAction{}, nil
-			})
-			continue
-		}
-		var keepParsed *parsedScript
-		actionFuncs = append(actionFuncs, func() (StmtAction, error) {
-			_ = keepParsed
-			mode, err := a.getParameterMode(stmt)
-			if err != nil {
-				return nil, err
-			}
-			if err := validateLiteralCasts(stmt, query); err != nil {
-				return nil, err
-			}
-			a.preRegisterWildcardTables(stmt)
-			resolved, err := a.analyzeResolvingScriptVariables(conn, stmt, mode, stmtArgs, query)
-			if err != nil {
-				return nil, fmt.Errorf("failed to analyze: %w", err)
-			}
-			// The rewritten statement's parser output must outlive the
-			// action, like parsed does for the original statements.
-			keepParsed = resolved.parsed
-			ctx = a.context(ctx, funcMap, tvfMap)
-			ctx = withSystemVars(ctx, conn.systemVars)
-			ctx = withConn(ctx, conn)
-			src := statementSource{sql: statementText(resolved.stmt, resolved.sql), inScript: len(parsed.stmts) > 1}
-			action, err := a.newStmtAction(withStatementSource(ctx, src), resolved.sql, stmtArgs, resolved.node)
-			if err != nil {
-				return nil, err
-			}
-			return action, nil
-		})
+		actionFuncs = append(actionFuncs, actionFunc)
 	}
 	return actionFuncs, nil
+}
+
+// scriptBuilder turns the statements of one script into actions. The
+// statements nested in a procedural-language block (IF / CASE / WHILE /
+// LOOP / REPEAT / FOR / BEGIN ... END) are built by it too, each time
+// the block runs them.
+type scriptBuilder struct {
+	a        *Analyzer
+	conn     *Conn
+	query    string
+	funcMap  map[string]*FunctionSpec
+	tvfMap   map[string]*TVFSpec
+	inScript bool
+	// keep owns the AST the statements point into.
+	keep *parsedScript
+}
+
+// actionFunc returns the action of one statement of the script.
+func (b *scriptBuilder) actionFunc(ctx context.Context, stmt googlesql.ASTStatementNode, stmtArgs []driver.NamedValue, declared map[string]bool) (stmtActionFunc, error) {
+	a, conn, query := b.a, b.conn, b.query
+	funcMap, tvfMap := b.funcMap, b.tvfMap
+	env := scriptEnv{funcMap: funcMap, tvfMap: tvfMap, args: stmtArgs}
+	switch s := stmt.(type) {
+	case *googlesql.ASTVariableDeclaration:
+		action, err := a.newDeclareAction(s, query, declared, env)
+		if err != nil {
+			return nil, err
+		}
+		return func() (StmtAction, error) { return action, nil }, nil
+	case *googlesql.ASTSingleAssignment:
+		action, err := a.newAssignmentAction(s, query, env)
+		if err != nil {
+			return nil, err
+		}
+		return func() (StmtAction, error) { return action, nil }, nil
+	case *googlesql.ASTAssignmentFromStruct:
+		action, err := a.newStructAssignmentAction(s, query, env)
+		if err != nil {
+			return nil, err
+		}
+		return func() (StmtAction, error) { return action, nil }, nil
+	}
+	// The procedural-language statements are not subclasses of
+	// ResolvedStatement, so AnalyzeStatementFromParserAST refuses them
+	// ("Statement not supported"). The driver runs IF / CASE / WHILE /
+	// LOOP / REPEAT / FOR / BREAK / CONTINUE itself (script_control.go).
+	if isScriptFlowStmt(stmt) {
+		action := &scriptControlStmtAction{b: b, stmt: stmt, args: stmtArgs}
+		return func() (StmtAction, error) { return action, nil }, nil
+	}
+	// RAISE / RETURN / CALL are accepted as no-ops: the body still has
+	// to parse, but nothing happens at execution.
+	if isScriptControlStmt(stmt) {
+		return func() (StmtAction, error) {
+			return &NoopStmtAction{}, nil
+		}, nil
+	}
+	var keepParsed *parsedScript
+	keep := b.keep
+	return func() (StmtAction, error) {
+		_ = keep
+		_ = keepParsed
+		mode, err := a.getParameterMode(stmt)
+		if err != nil {
+			return nil, err
+		}
+		if err := validateLiteralCasts(stmt, query); err != nil {
+			return nil, err
+		}
+		a.preRegisterWildcardTables(stmt)
+		resolved, err := a.analyzeResolvingScriptVariables(conn, stmt, mode, stmtArgs, query)
+		if err != nil {
+			return nil, fmt.Errorf("failed to analyze: %w", err)
+		}
+		// The rewritten statement's parser output must outlive the
+		// action, like parsed does for the original statements.
+		keepParsed = resolved.parsed
+		actx := a.context(ctx, funcMap, tvfMap)
+		actx = withSystemVars(actx, conn.systemVars)
+		actx = withConn(actx, conn)
+		src := statementSource{sql: statementText(resolved.stmt, resolved.sql), inScript: b.inScript}
+		action, err := a.newStmtAction(withStatementSource(actx, src), resolved.sql, stmtArgs, resolved.node)
+		if err != nil {
+			return nil, err
+		}
+		return action, nil
+	}, nil
 }
 
 func (a *Analyzer) context(
