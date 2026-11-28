@@ -113,6 +113,12 @@ func (c *Conn) SetScriptVariable(name, exprSQL string) {
 	c.scriptVars[strings.ToLower(name)] = exprSQL
 }
 
+// deleteScriptVariable removes a script variable (case-insensitive),
+// e.g. the loop variable of FOR ... IN once the loop ends.
+func (c *Conn) deleteScriptVariable(name string) {
+	delete(c.scriptVars, strings.ToLower(name))
+}
+
 // ScriptVariable returns the current SQL expression bound to a
 // script variable name (case-insensitive) and whether the name has
 // been declared.
