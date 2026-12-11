@@ -157,9 +157,10 @@ require (
 	modernc.org/quickjs v0.18.2 // indirect
 )
 
-replace github.com/goccy/googlesqlite => github.com/Zeus26286/googlesqlite v0.3.2-0.20261128125331-e72d3e78b3be
+// ../googlesqlite is the modified googlesqlite from this monorepo.
+replace github.com/goccy/googlesqlite => ../googlesqlite
 
-// Zeus26286/go-googlesql is go-googlesql v0.4.0 plus a fix that slices
+// ../go-googlesql is go-googlesql v0.4.0 plus a fix that slices
 // the wasm memory with uint32 addresses, so a wasm heap past 2 GiB no
 // longer panics with "slice bounds out of range [-2147...:]".
-replace github.com/goccy/go-googlesql => github.com/Zeus26286/go-googlesql v0.0.0-20261120091429-3e76f25f78d2
+replace github.com/goccy/go-googlesql => ../go-googlesql
