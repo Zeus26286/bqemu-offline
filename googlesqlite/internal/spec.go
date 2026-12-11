@@ -170,7 +170,13 @@ func (s *TableSpec) SQLiteSchema() string {
 		return viewSQLiteSchema(s)
 	}
 	if s.Query != "" {
-		return fmt.Sprintf("CREATE TABLE `%s` AS %s", s.TableName(), s.Query)
+		// CREATE TABLE IF NOT EXISTS ... AS SELECT on an existing table
+		// has no effect: neither the table nor its rows change.
+		stmt := "CREATE TABLE"
+		if s.CreateMode == googlesql.ResolvedCreateStatementEnums_CreateModeCreateIfNotExists {
+			stmt = "CREATE TABLE IF NOT EXISTS"
+		}
+		return fmt.Sprintf("%s `%s` AS %s", stmt, s.TableName(), s.Query)
 	}
 	columns := []string{}
 	for _, c := range s.Columns {

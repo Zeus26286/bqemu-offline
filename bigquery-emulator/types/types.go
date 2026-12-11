@@ -227,7 +227,11 @@ func (t Type) TypeKind() zsqltypes.TypeKind {
 	case BIGDECIMAL:
 		return zsqltypes.BIG_NUMERIC
 	case FLOAT:
-		return zsqltypes.FLOAT
+		// In a BigQuery schema, "FLOAT" is the legacy name of FLOAT64: the
+		// REST API reports every FLOAT64 column with type "FLOAT". GoogleSQL's
+		// FLOAT is a 32-bit type, and a DOUBLE value cannot be inserted into
+		// it, so map the name to DOUBLE like FLOAT64.
+		return zsqltypes.DOUBLE
 	case FLOAT64:
 		return zsqltypes.DOUBLE
 	case DOUBLE:

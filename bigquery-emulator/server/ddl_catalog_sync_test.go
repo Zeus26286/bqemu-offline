@@ -795,3 +795,78 @@ func TestFailedScriptSyncsCatalog(t *testing.T) {
 		assertNames(t, "schema", env.tableSchemaNames(t, "dataset1", "fs_g"), "x")
 	})
 }
+
+// TestFloatSchemaColumnAcceptsFloat64 covers tables whose columns the
+// emulator builds from a BigQuery schema, where a FLOAT64 column has type
+// "FLOAT". Each such column must stay a FLOAT64, so a later
+// INSERT ... SELECT of FLOAT64 values into it succeeds.
+func TestFloatSchemaColumnAcceptsFloat64(t *testing.T) {
+	const insert = "INSERT INTO dataset1.hist SELECT 'b' AS id, CAST('2.5' AS FLOAT64) AS alert_score"
+	for _, c := range []struct {
+		name   string
+		create func(t *testing.T, env *ddlTestEnv)
+	}{
+		{"tables.insert", func(t *testing.T, env *ddlTestEnv) {
+			if err := env.client.Dataset("dataset1").Table("hist").Create(env.ctx, &bigquery.TableMetadata{
+				Schema: bigquery.Schema{
+					{Name: "id", Type: bigquery.StringFieldType},
+					{Name: "alert_score", Type: bigquery.FloatFieldType},
+				},
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"query destination table", func(t *testing.T, env *ddlTestEnv) {
+			q := env.client.Query("SELECT 'a' AS id, CAST('1.5' AS FLOAT64) AS alert_score")
+			q.Dst = env.client.Dataset("dataset1").Table("hist")
+			job, err := q.Run(env.ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			status, err := job.Wait(env.ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := status.Err(); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"CREATE TABLE AS SELECT then CREATE TABLE IF NOT EXISTS", func(t *testing.T, env *ddlTestEnv) {
+			// The second statement makes the emulator restore the table's
+			// spec from its stored schema.
+			env.mustExec(t, "jobs.insert", "CREATE TABLE dataset1.hist AS SELECT * FROM (SELECT 'a' AS id, CAST('1.5' AS FLOAT64) AS alert_score)")
+			env.mustExec(t, "jobs.insert", "CREATE TABLE IF NOT EXISTS dataset1.hist (id STRING, alert_score FLOAT64)")
+		}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			env := newDDLTestEnv(t)
+			c.create(t, env)
+			env.mustExec(t, "jobs.insert", insert)
+			rows := env.mustRead(t, "SELECT alert_score FROM dataset1.hist WHERE id = 'b'")
+			if len(rows) != 1 || len(rows[0]) != 1 || rows[0][0] != float64(2.5) {
+				t.Fatalf("got %v, want [[2.5]]", rows)
+			}
+		})
+	}
+}
+
+// TestCreateTableAsSelectIfNotExistsOnExistingTable checks that CREATE TABLE
+// IF NOT EXISTS ... AS SELECT on an existing table has no effect: the job
+// succeeds, the table keeps its rows and schema, and later inserts work.
+func TestCreateTableAsSelectIfNotExistsOnExistingTable(t *testing.T) {
+	for _, mode := range []string{"jobs.insert", "jobs.query"} {
+		t.Run(mode, func(t *testing.T) {
+			env := newDDLTestEnv(t)
+			const ctas = "CREATE TABLE IF NOT EXISTS dataset1.hist AS SELECT * FROM (SELECT 'a' AS id, CAST('1.5' AS FLOAT64) AS alert_score)"
+			env.mustExec(t, mode, ctas)
+			env.mustExec(t, mode, ctas)
+			env.mustExec(t, mode, "INSERT INTO dataset1.hist SELECT 'b' AS id, CAST('2.5' AS FLOAT64) AS alert_score")
+			assertNames(t, "schema", env.tableSchemaNames(t, "dataset1", "hist"), "id", "alert_score")
+			rows := env.mustRead(t, "SELECT id, alert_score FROM dataset1.hist ORDER BY id")
+			want := [][]bigquery.Value{{"a", 1.5}, {"b", 2.5}}
+			if !reflect.DeepEqual(rows, want) {
+				t.Fatalf("got %v, want %v", rows, want)
+			}
+		})
+	}
+}
