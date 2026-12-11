@@ -453,9 +453,14 @@ func debugStream() io.Writer {
 }
 
 // systemVariableTypes lists the @@system_variable names the analyzer
-// must recognise. They are typed STRING because the only consumers
-// (consumer session settings) treat them as opaque strings;
+// must recognise. The settable ones are typed STRING because the only
+// consumers (consumer session settings) treat them as opaque strings;
 // the runtime side stores and reads back through Conn.systemVars.
+//
+// @@row_count is the INT64 the BigQuery system-variables reference
+// defines: the number of rows the previous statement of the script
+// inserted, updated or deleted when that statement is DML, NULL
+// otherwise. It is read-only and kept on Conn (see Conn.StatementDone).
 var systemVariableTypes = []struct {
 	path []string
 	kind googlesql.TypeKind
@@ -464,6 +469,15 @@ var systemVariableTypes = []struct {
 	{[]string{"dataset_project_id"}, googlesql.TypeKindTypeString},
 	{[]string{"dataset_id"}, googlesql.TypeKindTypeString},
 	{[]string{"project_id"}, googlesql.TypeKindTypeString},
+	{[]string{rowCountSystemVariable}, googlesql.TypeKindTypeInt64},
+}
+
+// rowCountSystemVariable is the name of @@row_count.
+const rowCountSystemVariable = "row_count"
+
+// readOnlySystemVariables are the @@system_variable names SET refuses.
+var readOnlySystemVariables = map[string]bool{
+	rowCountSystemVariable: true,
 }
 
 func registerSystemVariables(opt *googlesql.AnalyzerOptions) error {
@@ -1720,6 +1734,13 @@ func (b *scriptBuilder) actionFunc(ctx context.Context, stmt googlesql.ASTStatem
 			return nil, err
 		}
 		return func() (StmtAction, error) { return action, nil }, nil
+	case *googlesql.ASTAssertStatement:
+		// Evaluated when the script reaches it (script_assert.go).
+		action, err := a.newAssertAction(s, query, env)
+		if err != nil {
+			return nil, err
+		}
+		return func() (StmtAction, error) { return action, nil }, nil
 	}
 	// The procedural-language statements are not subclasses of
 	// ResolvedStatement, so AnalyzeStatementFromParserAST refuses them
@@ -2809,6 +2830,9 @@ func (a *Analyzer) newAssignmentStmtAction(ctx context.Context, _ string, _ []dr
 		return nil, fmt.Errorf("SET assignment target must be @@system_variable; got %T", target)
 	}
 	pathParts, _ := sysVar.NamePath()
+	if name := strings.Join(pathParts, "."); readOnlySystemVariables[strings.ToLower(name)] {
+		return nil, fmt.Errorf("system variable @@%s is read-only and cannot be set", name)
+	}
 	expr, _ := node.Expr()
 	exprSQL, err := newNode(expr).FormatSQL(ctx)
 	if err != nil {
@@ -2903,6 +2927,10 @@ func (a *Analyzer) newMergeStmtAction(ctx context.Context, _ string, _ []driver.
 	)
 
 	var stmts []string
+	// counted marks the statements whose affected rows make up the
+	// MERGE's row count: the per-WHEN INSERT / UPDATE / DELETE, not
+	// the staging-table setup and teardown.
+	counted := map[int]bool{}
 	// Defensive cleanup: a previous MERGE in this connection may have
 	// errored mid-flight and left the staging tables behind.
 	stmts = append(stmts,
@@ -2928,6 +2956,7 @@ func (a *Analyzer) newMergeStmtAction(ctx context.Context, _ string, _ []driver.
 			return nil, err
 		}
 		if stmt != "" {
+			counted[len(stmts)] = true
 			stmts = append(stmts, stmt)
 		}
 	}
@@ -2936,7 +2965,7 @@ func (a *Analyzer) newMergeStmtAction(ctx context.Context, _ string, _ []driver.
 		fmt.Sprintf("DROP TABLE IF EXISTS %s", tSetName),
 		fmt.Sprintf("DROP TABLE IF EXISTS %s", sOnlySetName),
 	)
-	return &MergeStmtAction{stmts: stmts}, nil
+	return &MergeStmtAction{stmts: stmts, counted: counted}, nil
 }
 
 // mergeProjectScan builds the per-side subquery used as one half of the

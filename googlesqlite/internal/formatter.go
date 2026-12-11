@@ -248,6 +248,16 @@ func (n *SystemVariableNode) FormatSQL(ctx context.Context) (string, error) {
 	}
 	pathParts, _ := n.node.NamePath()
 	name := strings.Join(pathParts, ".")
+	if strings.EqualFold(name, rowCountSystemVariable) {
+		// @@row_count is INT64 and lives on Conn rather than in the
+		// settable string map.
+		if conn := connFromContext(ctx); conn != nil {
+			if v, ok := conn.RowCount(); ok {
+				return literalFromValue(value.IntValue(v))
+			}
+		}
+		return "NULL", nil
+	}
 	// Read directly off the Conn so values written by an earlier SET
 	// in the same connection (or from another driver entrypoint that
 	// only sees Conn.SetSystemVariable) are observable. The

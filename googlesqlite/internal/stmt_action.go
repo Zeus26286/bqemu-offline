@@ -389,6 +389,16 @@ type DMLStmtAction struct {
 	args           []any
 	colTypes       []googlesql.Googlesql_TypeNode
 	formattedQuery string
+	// affected is the number of rows the last exec changed, for
+	// @@row_count; nil until the statement ran.
+	affected *int64
+}
+
+func (a *DMLStmtAction) rowCount() (int64, bool) {
+	if a.affected == nil {
+		return 0, false
+	}
+	return *a.affected, true
 }
 
 func (a *DMLStmtAction) Prepare(ctx context.Context, conn *Conn) (driver.Stmt, error) {
@@ -403,6 +413,10 @@ func (a *DMLStmtAction) exec(ctx context.Context, conn *Conn) (driver.Result, er
 	result, err := conn.ExecContext(ctx, a.formattedQuery, a.args...)
 	if err != nil {
 		return nil, fmt.Errorf("failed to exec %s: %w", a.formattedQuery, err)
+	}
+	a.affected = nil
+	if n, err := result.RowsAffected(); err == nil {
+		a.affected = &n
 	}
 	return result, nil
 }
@@ -879,6 +893,19 @@ func (a *TruncateStmtAction) Cleanup(ctx context.Context, conn *Conn) error {
 
 type MergeStmtAction struct {
 	stmts []string
+	// counted holds the indexes of the statements in stmts whose
+	// affected rows add up to the MERGE's row count.
+	counted map[int]bool
+	// affected is the number of rows the last exec inserted, updated
+	// and deleted together, for @@row_count; nil until it ran.
+	affected *int64
+}
+
+func (a *MergeStmtAction) rowCount() (int64, bool) {
+	if a.affected == nil {
+		return 0, false
+	}
+	return *a.affected, true
 }
 
 func (a *MergeStmtAction) Prepare(ctx context.Context, conn *Conn) (driver.Stmt, error) {
@@ -886,11 +913,22 @@ func (a *MergeStmtAction) Prepare(ctx context.Context, conn *Conn) (driver.Stmt,
 }
 
 func (a *MergeStmtAction) exec(ctx context.Context, conn *Conn) error {
-	for _, stmt := range a.stmts {
-		if _, err := conn.ExecContext(ctx, stmt); err != nil {
+	a.affected = nil
+	var total int64
+	for i, stmt := range a.stmts {
+		result, err := conn.ExecContext(ctx, stmt)
+		if err != nil {
 			return fmt.Errorf("failed to exec merge statement %s: %w", stmt, err)
 		}
+		if a.counted[i] {
+			n, err := result.RowsAffected()
+			if err != nil {
+				return fmt.Errorf("failed to read the rows merge statement %s affected: %w", stmt, err)
+			}
+			total += n
+		}
 	}
+	a.affected = &total
 	return nil
 }
 

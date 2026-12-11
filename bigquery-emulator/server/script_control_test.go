@@ -73,3 +73,48 @@ func TestScriptControlFlow(t *testing.T) {
 		}
 	}
 }
+
+// TestScriptRowCountAssert checks @@row_count and ASSERT through the
+// BigQuery API: @@row_count is the number of rows the previous DML
+// statement of the script changed, and a FALSE assertion fails the job
+// with its description.
+func TestScriptRowCountAssert(t *testing.T) {
+	env := newDDLTestEnv(t)
+	const msg = "publication state must contain exactly one guard row"
+	for _, mode := range ddlModes {
+		suffix := strings.NewReplacer(".", "_").Replace(mode)
+		table := "dataset1.rc_pub_" + suffix
+		env.mustExec(t, mode, "CREATE TABLE "+table+" (id INT64, state STRING)")
+		env.mustExec(t, mode, "INSERT INTO "+table+" (id, state) VALUES (1, 'guard'), (2, 'other')")
+		t.Run(mode+"/row_count", func(t *testing.T) {
+			rows, err := env.readParamQuery(mode, "UPDATE "+table+" SET state = 'x' WHERE TRUE; SELECT @@row_count", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if want := [][]bigquery.Value{{int64(2)}}; !reflect.DeepEqual(rows, want) {
+				t.Fatalf("got rows %v, want %v", rows, want)
+			}
+		})
+		t.Run(mode+"/assert_holds", func(t *testing.T) {
+			rows, err := env.readParamQuery(mode,
+				"UPDATE "+table+" SET state = 'published' WHERE id = 1; "+
+					"ASSERT @@row_count = 1 AS '"+msg+"'; "+
+					"SELECT state FROM "+table+" WHERE id = 1", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if want := [][]bigquery.Value{{"published"}}; !reflect.DeepEqual(rows, want) {
+				t.Fatalf("got rows %v, want %v", rows, want)
+			}
+		})
+		t.Run(mode+"/assert_fails", func(t *testing.T) {
+			_, err := env.readParamQuery(mode,
+				"UPDATE "+table+" SET state = 'published' WHERE id = 99; "+
+					"ASSERT @@row_count = 1 AS '"+msg+"'; "+
+					"SELECT 'not reached'", nil)
+			if err == nil || !strings.Contains(err.Error(), msg) {
+				t.Fatalf("got error %v, want one containing %q", err, msg)
+			}
+		})
+	}
+}
