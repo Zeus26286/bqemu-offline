@@ -380,8 +380,9 @@ func TestNoopDDLCreateProcedure(t *testing.T) {
 	}
 }
 
-// TestNoopDDLAssertStmt drives ASSERT — analyzer accepts, runtime
-// no-op (would normally check the predicate at runtime).
+// TestNoopDDLAssertStmt drives ASSERT with a TRUE predicate, which
+// succeeds without a result. A failing ASSERT is covered by the
+// syntax/script/assert spec and TestScriptRowCount.
 //
 // Reference: docs/third_party/googlesql-docs/data-manipulation-language.md
 // "ASSERT" / procedural-language ASSERT grammar.
@@ -399,9 +400,7 @@ func TestNoopDDLAssertStmt(t *testing.T) {
 	}
 	defer conn.Close()
 
-	// ASSERT with a constant TRUE predicate — runtime is a no-op so
-	// the value is irrelevant, but the analyzer requires the predicate
-	// to be a valid BOOL expression.
+	// ASSERT with a constant TRUE predicate succeeds.
 	if _, err := conn.ExecContext(ctx,
 		"ASSERT TRUE AS 'sanity'"); err != nil {
 		t.Fatalf("ASSERT: %v", err)

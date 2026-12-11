@@ -231,6 +231,7 @@ func (x *scriptExecutor) runSimple(ctx context.Context, stmt googlesql.ASTStatem
 		if err != nil {
 			return err
 		}
+		x.conn.StatementDone(action)
 		x.result = r
 		return nil
 	}
@@ -238,6 +239,7 @@ func (x *scriptExecutor) runSimple(ctx context.Context, stmt googlesql.ASTStatem
 	if err != nil {
 		return err
 	}
+	x.conn.StatementDone(action)
 	// Only the rows of the last statement are returned; release the
 	// ones a previous statement (e.g. an earlier loop iteration)
 	// produced.

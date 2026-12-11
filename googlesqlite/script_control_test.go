@@ -6,6 +6,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 )
 
 // TestScriptControlFlow checks that the procedural-language statements
@@ -283,6 +284,47 @@ func TestScriptControlFlowErrors(t *testing.T) {
 			}
 			if err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("got error %v, want it to contain %q", err, tc.want)
+			}
+		})
+	}
+}
+
+// TestScriptReleasesIntermediateRows checks that a script whose earlier
+// statements return rows, or which fails after such a statement, does
+// not leave a result set open: an open one keeps the SQLite connection
+// busy, and closing the database then blocks forever.
+func TestScriptReleasesIntermediateRows(t *testing.T) {
+	t.Parallel()
+	for _, query := range []string{
+		"SELECT 1; SELECT 2",
+		"SELECT 1; ASSERT FALSE AS 'stop'",
+	} {
+		t.Run(query, func(t *testing.T) {
+			t.Parallel()
+			db, err := sql.Open("googlesqlite", ":memory:")
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx := context.Background()
+			conn, err := db.Conn(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if rows, err := conn.QueryContext(ctx, query); err == nil {
+				for rows.Next() {
+				}
+				_ = rows.Close()
+			}
+			done := make(chan struct{})
+			go func() {
+				_ = conn.Close()
+				_ = db.Close()
+				close(done)
+			}()
+			select {
+			case <-done:
+			case <-time.After(30 * time.Second):
+				t.Fatal("closing the database blocked")
 			}
 		})
 	}

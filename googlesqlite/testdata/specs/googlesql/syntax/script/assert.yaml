@@ -15,3 +15,36 @@ cases:
     expected:
       rows:
         - [1]
+  # The four Examples of debugging-statements.md "ASSERT".
+  - desc: ASSERT more than 5 rows succeeds
+    sql: |-
+      ASSERT (
+        (SELECT COUNT(*) > 5 FROM UNNEST([1, 2, 3, 4, 5, 6]))
+      ) AS 'Table must contain more than 5 rows.'
+    expected:
+      rows:
+  - desc: ASSERT more than 10 rows fails with the description
+    sql: |-
+      ASSERT (
+        (SELECT COUNT(*) > 10 FROM UNNEST([1, 2, 3, 4, 5, 6]))
+      ) AS 'Table must contain more than 10 rows.'
+    expected:
+      error:
+        contains: "Table must contain more than 10 rows."
+  - desc: ASSERT EXISTS value 7907 succeeds
+    sql: |-
+      ASSERT
+        EXISTS(
+          (SELECT X FROM UNNEST([7877, 7879, 7883, 7901, 7907]) AS X WHERE X = 7907))
+      AS 'Column X must contain the value 7907.'
+    expected:
+      rows:
+  - desc: ASSERT EXISTS value 7919 fails with the description
+    sql: |-
+      ASSERT
+        EXISTS(
+          (SELECT X FROM UNNEST([7877, 7879, 7883, 7901, 7907]) AS X WHERE X = 7919))
+      AS 'Column X must contain the value 7919'
+    expected:
+      error:
+        contains: "Column X must contain the value 7919"

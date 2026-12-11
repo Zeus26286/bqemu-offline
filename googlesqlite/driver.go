@@ -518,6 +518,7 @@ func (c *Conn) ExecContext(ctx context.Context, query string, args []driver.Name
 		if err != nil {
 			return nil, err
 		}
+		conn.StatementDone(action)
 		result = r
 	}
 	return result, nil
@@ -538,6 +539,18 @@ func (c *Conn) QueryContext(ctx context.Context, query string, args []driver.Nam
 		rows    *internal.Rows
 	)
 	defer func() {
+		if e != nil {
+			// Nobody gets the rows of a failed script: release them,
+			// or the open result set keeps the SQLite connection busy
+			// and closing it blocks forever.
+			if rows != nil {
+				_ = rows.Close()
+			}
+			for _, action := range actions {
+				_ = action.Cleanup(ctx, conn)
+			}
+			return
+		}
 		if rows != nil {
 			// If we call cleanup action at the end of QueryContext function,
 			// there is a possibility that the deleted table will be referenced when scanning from Rows,
@@ -555,6 +568,12 @@ func (c *Conn) QueryContext(ctx context.Context, query string, args []driver.Nam
 		queryRows, err := action.QueryContext(ctx, conn)
 		if err != nil {
 			return nil, err
+		}
+		conn.StatementDone(action)
+		// Only the rows of the last statement are returned; release
+		// the ones an earlier statement of the script produced.
+		if rows != nil && rows != queryRows {
+			_ = rows.Close()
 		}
 		rows = queryRows
 	}

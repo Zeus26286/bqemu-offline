@@ -48,6 +48,9 @@ type Conn struct {
 	systemVars     map[string]string
 	scriptVars     map[string]string
 	materializeCTE bool
+	// rowCount is @@row_count; nil is NULL. It lives for one script
+	// (one driver call), like a BigQuery job.
+	rowCount *int64
 	// owner is the driver connection that created this Conn, for the
 	// statement hook.
 	owner any
@@ -146,6 +149,41 @@ func (c *Conn) SetSystemVariable(name, value string) {
 		c.systemVars = map[string]string{}
 	}
 	c.systemVars[name] = value
+}
+
+// RowCount returns the value of @@row_count: the number of rows the
+// previous statement of the script inserted, updated or deleted, and
+// false (NULL) when that statement was not DML or none ran yet.
+func (c *Conn) RowCount() (int64, bool) {
+	if c.rowCount == nil {
+		return 0, false
+	}
+	return *c.rowCount, true
+}
+
+// rowCountReporter is implemented by the DML actions. rowCount
+// returns the rows the last run of the statement affected.
+type rowCountReporter interface {
+	rowCount() (int64, bool)
+}
+
+// StatementDone updates @@row_count once a statement of the script has
+// run: a DML statement sets it to the rows it affected, any other
+// statement resets it to NULL. A procedural block leaves it as the
+// last statement it ran set it.
+func (c *Conn) StatementDone(action StmtAction) {
+	switch a := action.(type) {
+	case *scriptControlStmtAction:
+		// The statements in the block already updated it.
+	case rowCountReporter:
+		if n, ok := a.rowCount(); ok {
+			c.rowCount = &n
+		} else {
+			c.rowCount = nil
+		}
+	default:
+		c.rowCount = nil
+	}
 }
 
 // SystemVariable returns the current session value of the given
