@@ -2722,6 +2722,9 @@ func (c *Catalog) copyTableSpec(spec *TableSpec, newNamePath []string) *TableSpe
 		Columns:    spec.Columns,
 		CreateMode: spec.CreateMode,
 		Options:    spec.Options,
+
+		ClusteringColumns:  spec.ClusteringColumns,
+		PartitioningColumn: spec.PartitioningColumn,
 	}
 }
 

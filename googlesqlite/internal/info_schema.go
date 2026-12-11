@@ -82,6 +82,7 @@ var infoSchemaViews = []*infoSchemaView{
 			{Name: "is_partitioning_column", Type: "STRING"},
 			{Name: "is_hidden", Type: "STRING"},
 			{Name: "is_system_defined", Type: "STRING"},
+			{Name: "clustering_ordinal_position", Type: "INT64"},
 		},
 		BuildRows: buildColumnsRows,
 	},
@@ -227,6 +228,19 @@ func buildColumnsRows(c *Catalog, schema string) []map[string]value.Value {
 		}
 		tableName := t.NamePath[len(t.NamePath)-1]
 		for i, col := range t.Columns {
+			// clustering_ordinal_position is the 1-based offset of the
+			// column in the table's CLUSTER BY list, NULL otherwise.
+			var clusteringPos value.Value
+			for j, name := range t.ClusteringColumns {
+				if strings.EqualFold(name, col.Name) {
+					clusteringPos = value.IntValue(int64(j + 1))
+					break
+				}
+			}
+			isPartitioning := "NO"
+			if t.PartitioningColumn != "" && strings.EqualFold(t.PartitioningColumn, col.Name) {
+				isPartitioning = "YES"
+			}
 			isNullable := "YES"
 			if col.IsNotNull {
 				isNullable = "NO"
@@ -239,9 +253,11 @@ func buildColumnsRows(c *Catalog, schema string) []map[string]value.Value {
 				"ordinal_position":       value.IntValue(int64(i + 1)),
 				"is_nullable":            value.StringValue(isNullable),
 				"data_type":              value.StringValue(infoSchemaDataType(col.Type)),
-				"is_partitioning_column": value.StringValue("NO"),
+				"is_partitioning_column": value.StringValue(isPartitioning),
 				"is_hidden":              value.StringValue("NO"),
 				"is_system_defined":      value.StringValue("NO"),
+
+				"clustering_ordinal_position": clusteringPos,
 			})
 		}
 	}
