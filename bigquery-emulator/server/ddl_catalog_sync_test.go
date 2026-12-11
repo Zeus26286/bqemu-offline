@@ -849,3 +849,24 @@ func TestFloatSchemaColumnAcceptsFloat64(t *testing.T) {
 		})
 	}
 }
+
+// TestCreateTableAsSelectIfNotExistsOnExistingTable checks that CREATE TABLE
+// IF NOT EXISTS ... AS SELECT on an existing table has no effect: the job
+// succeeds, the table keeps its rows and schema, and later inserts work.
+func TestCreateTableAsSelectIfNotExistsOnExistingTable(t *testing.T) {
+	for _, mode := range []string{"jobs.insert", "jobs.query"} {
+		t.Run(mode, func(t *testing.T) {
+			env := newDDLTestEnv(t)
+			const ctas = "CREATE TABLE IF NOT EXISTS dataset1.hist AS SELECT * FROM (SELECT 'a' AS id, CAST('1.5' AS FLOAT64) AS alert_score)"
+			env.mustExec(t, mode, ctas)
+			env.mustExec(t, mode, ctas)
+			env.mustExec(t, mode, "INSERT INTO dataset1.hist SELECT 'b' AS id, CAST('2.5' AS FLOAT64) AS alert_score")
+			assertNames(t, "schema", env.tableSchemaNames(t, "dataset1", "hist"), "id", "alert_score")
+			rows := env.mustRead(t, "SELECT id, alert_score FROM dataset1.hist ORDER BY id")
+			want := [][]bigquery.Value{{"a", 1.5}, {"b", 2.5}}
+			if !reflect.DeepEqual(rows, want) {
+				t.Fatalf("got %v, want %v", rows, want)
+			}
+		})
+	}
+}
