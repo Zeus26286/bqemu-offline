@@ -880,24 +880,41 @@ func (p *alterTablePlan) run(ctx context.Context, server *Server, tx *connection
 	return second, nil
 }
 
-// clusteringColumns returns the clustering columns of the rebuilt table: those
-// of the table before the statement, renamed by RENAME COLUMN. BigQuery
-// rejects dropping a clustering column, so a column that is gone is skipped
-// only defensively.
-func (p *alterTablePlan) clusteringColumns() []string {
-	if p.srcSpec == nil || len(p.srcSpec.ClusteringColumns) == 0 {
-		return nil
+// layout returns the partitioning and clustering columns of the rebuilt
+// table: those of the table before the statement, renamed by RENAME COLUMN.
+// BigQuery rejects dropping a partitioning or clustering column, so a column
+// that is gone is skipped only defensively.
+func (p *alterTablePlan) layout() contentdata.TableLayout {
+	var layout contentdata.TableLayout
+	if p.srcSpec == nil {
+		return layout
 	}
-	out := make([]string, 0, len(p.srcSpec.ClusteringColumns))
-	for _, name := range p.srcSpec.ClusteringColumns {
+	newName := func(old string) string {
 		for _, c := range p.columns {
-			if c.oldField != nil && strings.EqualFold(c.oldField.Name, name) {
-				out = append(out, c.name)
-				break
+			if c.oldField != nil && strings.EqualFold(c.oldField.Name, old) {
+				return c.name
 			}
 		}
+		return ""
 	}
-	return out
+	if p.srcSpec.PartitioningColumn != "" {
+		layout.PartitionColumn = newName(p.srcSpec.PartitioningColumn)
+	}
+	for _, name := range p.srcSpec.ClusteringColumns {
+		if n := newName(name); n != "" {
+			layout.Clustering = append(layout.Clustering, n)
+		}
+	}
+	return layout
+}
+
+// specLayout returns the partitioning and clustering columns googlesqlite
+// recorded in a table spec.
+func specLayout(spec *googlesqlite.TableSpec) contentdata.TableLayout {
+	if spec == nil {
+		return contentdata.TableLayout{}
+	}
+	return contentdata.TableLayout{PartitionColumn: spec.PartitioningColumn, Clustering: spec.ClusteringColumns}
 }
 
 // finishSQL returns the second step of the rebuild. cat is the catalog change
@@ -929,7 +946,7 @@ func (p *alterTablePlan) finishSQL(ctx context.Context, server *Server, cat *goo
 			zap.String("table", p.ref.TableId))
 		defs = nil
 	}
-	return server.contentRepo.FinishRebuildTableSQL(p.tmpRef, p.dstRef(), defs, p.clusteringColumns())
+	return server.contentRepo.FinishRebuildTableSQL(p.tmpRef, p.dstRef(), defs, p.layout())
 }
 
 // columnDefinitions returns the definitions of the columns of the plan, of
@@ -1133,7 +1150,7 @@ func (p *alterTablePlan) restoreCatalog(ctx context.Context, server *Server) err
 		if !ok || len(defs) == 0 {
 			return fmt.Errorf("the emulator cannot express the columns of the table")
 		}
-		sql, err := server.contentRepo.RestoreTableSpecSQL(p.ref, defs, src.ClusteringColumns)
+		sql, err := server.contentRepo.RestoreTableSpecSQL(p.ref, defs, specLayout(src))
 		if err != nil {
 			return err
 		}

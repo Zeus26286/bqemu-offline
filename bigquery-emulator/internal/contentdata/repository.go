@@ -175,34 +175,66 @@ func (r *Repository) createTableSQL(table *bigqueryv2.Table, ifNotExists bool) (
 	if ifNotExists {
 		stmt = "CREATE TABLE IF NOT EXISTS"
 	}
-	var clustering []string
-	if table.Clustering != nil {
-		clustering = table.Clustering.Fields
-	}
-	clusterBy, err := clusterByClause(clustering)
+	layout, err := TableLayoutOf(table).clause()
 	if err != nil {
 		return "", err
 	}
-	return fmt.Sprintf("%s `%s` (%s)%s", stmt, tablePath, strings.Join(fields, ","), clusterBy), nil
+	return fmt.Sprintf("%s `%s` (%s)%s", stmt, tablePath, strings.Join(fields, ","), layout), nil
 }
 
-// clusterByClause returns the CLUSTER BY clause, with a leading space, that
-// gives a table the given clustering columns, or an empty string for none.
-// googlesqlite does not cluster rows physically, but records the columns in
-// the table spec, where INFORMATION_SCHEMA.COLUMNS reports them as
-// clustering_ordinal_position.
-func clusterByClause(clustering []string) (string, error) {
-	if len(clustering) == 0 {
-		return "", nil
+// TableLayout is the partitioning column and the clustering columns of a
+// table. googlesqlite neither partitions nor clusters rows physically, but
+// records both in the table spec from the PARTITION BY and CLUSTER BY
+// clauses, and INFORMATION_SCHEMA.COLUMNS reports them as
+// is_partitioning_column and clustering_ordinal_position. Every CREATE TABLE
+// the emulator runs for a table therefore carries them.
+type TableLayout struct {
+	// PartitionColumn is the partitioning column, or empty for an
+	// unpartitioned or ingestion-time partitioned table.
+	PartitionColumn string
+	// Clustering are the clustering columns, in order.
+	Clustering []string
+}
+
+// TableLayoutOf returns the layout of a table's metadata.
+func TableLayoutOf(table *bigqueryv2.Table) TableLayout {
+	var layout TableLayout
+	if table == nil {
+		return layout
 	}
-	cols := make([]string, 0, len(clustering))
-	for _, name := range clustering {
-		if err := validateIdent("clustering column", name); err != nil {
+	switch {
+	case table.TimePartitioning != nil:
+		layout.PartitionColumn = table.TimePartitioning.Field
+	case table.RangePartitioning != nil:
+		layout.PartitionColumn = table.RangePartitioning.Field
+	}
+	if table.Clustering != nil {
+		layout.Clustering = table.Clustering.Fields
+	}
+	return layout
+}
+
+// clause returns the PARTITION BY and CLUSTER BY clauses of the layout, with
+// a leading space, or an empty string for none.
+func (l TableLayout) clause() (string, error) {
+	var b strings.Builder
+	if l.PartitionColumn != "" {
+		if err := validateIdent("partitioning column", l.PartitionColumn); err != nil {
 			return "", err
 		}
-		cols = append(cols, fmt.Sprintf("`%s`", escapeIdent(name)))
+		fmt.Fprintf(&b, " PARTITION BY `%s`", escapeIdent(l.PartitionColumn))
 	}
-	return " CLUSTER BY " + strings.Join(cols, ", "), nil
+	if len(l.Clustering) != 0 {
+		cols := make([]string, 0, len(l.Clustering))
+		for _, name := range l.Clustering {
+			if err := validateIdent("clustering column", name); err != nil {
+				return "", err
+			}
+			cols = append(cols, fmt.Sprintf("`%s`", escapeIdent(name)))
+		}
+		b.WriteString(" CLUSTER BY " + strings.Join(cols, ", "))
+	}
+	return b.String(), nil
 }
 
 // RefreshCatalog makes googlesqlite rebuild its analyzer catalog from the
@@ -316,9 +348,9 @@ func (r *Repository) RebuildTableSQL(src, tmp *bigqueryv2.TableReference, projec
 // that creates dst with the given column definitions, copies the rows of tmp
 // into it and drops tmp. The columns of tmp must have the names and the
 // order of columns. With no column definitions, dst is created by CREATE
-// TABLE ... AS SELECT and has no column constraints. clustering are the
-// clustering columns of dst.
-func (r *Repository) FinishRebuildTableSQL(tmp, dst *bigqueryv2.TableReference, columns []ColumnDefinition, clustering []string) (string, error) {
+// TABLE ... AS SELECT and has no column constraints. layout is the layout of
+// dst.
+func (r *Repository) FinishRebuildTableSQL(tmp, dst *bigqueryv2.TableReference, columns []ColumnDefinition, layout TableLayout) (string, error) {
 	tmpPath, err := r.tablePath(tmp.ProjectId, tmp.DatasetId, tmp.TableId)
 	if err != nil {
 		return "", err
@@ -327,14 +359,14 @@ func (r *Repository) FinishRebuildTableSQL(tmp, dst *bigqueryv2.TableReference, 
 	if err != nil {
 		return "", err
 	}
-	clusterBy, err := clusterByClause(clustering)
+	layoutClause, err := layout.clause()
 	if err != nil {
 		return "", err
 	}
 	if len(columns) == 0 {
 		return fmt.Sprintf(
 			"CREATE TABLE `%s`%s AS SELECT * FROM `%s`; DROP TABLE `%s`",
-			dstPath, clusterBy, tmpPath, tmpPath,
+			dstPath, layoutClause, tmpPath, tmpPath,
 		), nil
 	}
 	defs, names, err := columnDefinitions(columns)
@@ -344,16 +376,15 @@ func (r *Repository) FinishRebuildTableSQL(tmp, dst *bigqueryv2.TableReference, 
 	nameList := strings.Join(names, ", ")
 	return fmt.Sprintf(
 		"CREATE TABLE `%s` (%s)%s; INSERT INTO `%s` (%s) SELECT %s FROM `%s`; DROP TABLE `%s`",
-		dstPath, defs, clusterBy, dstPath, nameList, nameList, tmpPath, tmpPath,
+		dstPath, defs, layoutClause, dstPath, nameList, nameList, tmpPath, tmpPath,
 	), nil
 }
 
 // RestoreTableSpecSQL returns a CREATE TABLE IF NOT EXISTS statement for a
 // table that exists in SQLite. SQLite leaves the table alone, while
 // googlesqlite records the given column definitions as the table's spec
-// (see RestoreTableSpec), including their constraints, and the given
-// clustering columns.
-func (r *Repository) RestoreTableSpecSQL(ref *bigqueryv2.TableReference, columns []ColumnDefinition, clustering []string) (string, error) {
+// (see RestoreTableSpec), including their constraints, and the given layout.
+func (r *Repository) RestoreTableSpecSQL(ref *bigqueryv2.TableReference, columns []ColumnDefinition, layout TableLayout) (string, error) {
 	path, err := r.tablePath(ref.ProjectId, ref.DatasetId, ref.TableId)
 	if err != nil {
 		return "", err
@@ -365,16 +396,16 @@ func (r *Repository) RestoreTableSpecSQL(ref *bigqueryv2.TableReference, columns
 	if err != nil {
 		return "", err
 	}
-	clusterBy, err := clusterByClause(clustering)
+	layoutClause, err := layout.clause()
 	if err != nil {
 		return "", err
 	}
-	return fmt.Sprintf("CREATE TABLE IF NOT EXISTS `%s` (%s)%s", path, defs, clusterBy), nil
+	return fmt.Sprintf("CREATE TABLE IF NOT EXISTS `%s` (%s)%s", path, defs, layoutClause), nil
 }
 
 // CreateTableSQL returns a CREATE TABLE statement for ref with the given
-// column definitions and clustering columns.
-func (r *Repository) CreateTableSQL(ref *bigqueryv2.TableReference, columns []ColumnDefinition, clustering []string) (string, error) {
+// column definitions and layout.
+func (r *Repository) CreateTableSQL(ref *bigqueryv2.TableReference, columns []ColumnDefinition, layout TableLayout) (string, error) {
 	path, err := r.tablePath(ref.ProjectId, ref.DatasetId, ref.TableId)
 	if err != nil {
 		return "", err
@@ -386,11 +417,11 @@ func (r *Repository) CreateTableSQL(ref *bigqueryv2.TableReference, columns []Co
 	if err != nil {
 		return "", err
 	}
-	clusterBy, err := clusterByClause(clustering)
+	layoutClause, err := layout.clause()
 	if err != nil {
 		return "", err
 	}
-	return fmt.Sprintf("CREATE TABLE `%s` (%s)%s", path, defs, clusterBy), nil
+	return fmt.Sprintf("CREATE TABLE `%s` (%s)%s", path, defs, layoutClause), nil
 }
 
 // CreateTableAsQuerySQL returns a CREATE TABLE ... AS SELECT statement that

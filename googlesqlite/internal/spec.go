@@ -137,6 +137,10 @@ type TableSpec struct {
 	// order. INFORMATION_SCHEMA.COLUMNS reports each one's 1-based
 	// offset in this list as clustering_ordinal_position.
 	ClusteringColumns []string `json:"clusteringColumns,omitempty"`
+	// PartitioningColumn is the column of the PARTITION BY clause, or
+	// empty for an unpartitioned or ingestion-time partitioned table.
+	// INFORMATION_SCHEMA.COLUMNS reports it as is_partitioning_column.
+	PartitioningColumn string `json:"partitioningColumn,omitempty"`
 }
 
 // TableOptionSpec captures a single CREATE TABLE OPTIONS entry. Type
@@ -713,12 +717,23 @@ func newTableSpecWithQuery(ctx context.Context, namePath *NamePath, query string
 		UpdatedAt:  now,
 		CreatedAt:  now,
 
-		ClusteringColumns: newClusteringColumns(m1(stmt.ClusterByList())),
+		ClusteringColumns:  newClusteringColumns(m1(stmt.ClusterByList())),
+		PartitioningColumn: newPartitioningColumn(m1(stmt.PartitionByList())),
 	}
 }
 
-// newClusteringColumns extracts the column names of a CLUSTER BY
-// list. BigQuery accepts only plain column references there, so any
+// newPartitioningColumn returns the column of a PARTITION BY list. The
+// SQL rewrite (stripPartitionByClause) reduces the clause to a bare
+// column reference, so the list holds at most one column reference.
+func newPartitioningColumn(exprs []googlesql.ResolvedExprNode) string {
+	if cols := newClusteringColumns(exprs); len(cols) > 0 {
+		return cols[0]
+	}
+	return ""
+}
+
+// newClusteringColumns extracts the column names of a CLUSTER BY (or
+// PARTITION BY) list. BigQuery accepts only plain column references there, so any
 // other expression shape is skipped.
 func newClusteringColumns(exprs []googlesql.ResolvedExprNode) []string {
 	if len(exprs) == 0 {
@@ -900,7 +915,8 @@ func newTableAsSelectSpec(ctx context.Context, namePath *NamePath, query string,
 		UpdatedAt:  now,
 		CreatedAt:  now,
 
-		ClusteringColumns: newClusteringColumns(m1(stmt.ClusterByList())),
+		ClusteringColumns:  newClusteringColumns(m1(stmt.ClusterByList())),
+		PartitioningColumn: newPartitioningColumn(m1(stmt.PartitionByList())),
 	}
 }
 

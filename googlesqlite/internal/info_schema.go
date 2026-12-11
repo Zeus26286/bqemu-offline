@@ -237,6 +237,10 @@ func buildColumnsRows(c *Catalog, schema string) []map[string]value.Value {
 					break
 				}
 			}
+			isPartitioning := "NO"
+			if t.PartitioningColumn != "" && strings.EqualFold(t.PartitioningColumn, col.Name) {
+				isPartitioning = "YES"
+			}
 			isNullable := "YES"
 			if col.IsNotNull {
 				isNullable = "NO"
@@ -249,7 +253,7 @@ func buildColumnsRows(c *Catalog, schema string) []map[string]value.Value {
 				"ordinal_position":       value.IntValue(int64(i + 1)),
 				"is_nullable":            value.StringValue(isNullable),
 				"data_type":              value.StringValue(infoSchemaDataType(col.Type)),
-				"is_partitioning_column": value.StringValue("NO"),
+				"is_partitioning_column": value.StringValue(isPartitioning),
 				"is_hidden":              value.StringValue("NO"),
 				"is_system_defined":      value.StringValue("NO"),
 

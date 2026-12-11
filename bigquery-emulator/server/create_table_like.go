@@ -450,11 +450,7 @@ func (p *createLikePlan) run(ctx context.Context, server *Server, tx *connection
 			return nil, err
 		}
 	}
-	var clustering []string
-	if p.table.Clustering != nil {
-		clustering = p.table.Clustering.Fields
-	}
-	sql, err := server.contentRepo.CreateTableSQL(dst, p.columns, clustering)
+	sql, err := server.contentRepo.CreateTableSQL(dst, p.columns, contentdata.TableLayoutOf(p.table))
 	if err != nil {
 		return nil, err
 	}
@@ -545,7 +541,7 @@ func (p *createLikePlan) restoreCatalog(ctx context.Context, server *Server) err
 		if !ok || len(defs) == 0 {
 			return fmt.Errorf("the emulator cannot express the columns of the table")
 		}
-		sql, err := server.contentRepo.RestoreTableSpecSQL(dst, defs, p.oldDstSpec.ClusteringColumns)
+		sql, err := server.contentRepo.RestoreTableSpecSQL(dst, defs, specLayout(p.oldDstSpec))
 		if err != nil {
 			return err
 		}

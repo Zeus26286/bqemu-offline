@@ -55,3 +55,52 @@ cases:
     expected:
       rows:
         - [0]
+  # is_partitioning_column is "YES if the column is a partitioning
+  # column; otherwise, NO" (BigQuery INFORMATION_SCHEMA.COLUMNS reference).
+  - desc: COLUMNS reports is_partitioning_column for a PARTITION BY column
+    setup:
+      - CREATE TABLE col_pt_ds.col_pt_tbl (dt DATE, external_alert_id STRING, country STRING) PARTITION BY dt CLUSTER BY external_alert_id, country
+    sql: |-
+      SELECT column_name, is_partitioning_column
+      FROM col_pt_ds.INFORMATION_SCHEMA.COLUMNS
+      WHERE table_name='col_pt_tbl'
+      ORDER BY ordinal_position
+    expected:
+      rows:
+        - ['dt', 'YES']
+        - ['external_alert_id', 'NO']
+        - ['country', 'NO']
+  - desc: is_partitioning_column reports the column of a PARTITION BY expression
+    setup:
+      - CREATE TABLE col_pt_ds.col_pt_expr (ts TIMESTAMP, a INT64) PARTITION BY TIMESTAMP_TRUNC(ts, HOUR)
+    sql: |-
+      SELECT column_name, is_partitioning_column
+      FROM col_pt_ds.INFORMATION_SCHEMA.COLUMNS
+      WHERE table_name='col_pt_expr'
+      ORDER BY ordinal_position
+    expected:
+      rows:
+        - ['ts', 'YES']
+        - ['a', 'NO']
+  - desc: is_partitioning_column reports the column of integer-range partitioning
+    setup:
+      - CREATE TABLE col_pt_ds.col_pt_range (a STRING, id INT64) PARTITION BY RANGE_BUCKET(id, GENERATE_ARRAY(0, 100, 10))
+    sql: |-
+      SELECT column_name, is_partitioning_column
+      FROM col_pt_ds.INFORMATION_SCHEMA.COLUMNS
+      WHERE table_name='col_pt_range'
+      ORDER BY ordinal_position
+    expected:
+      rows:
+        - ['a', 'NO']
+        - ['id', 'YES']
+  - desc: is_partitioning_column is NO for every column of an unpartitioned table
+    setup:
+      - CREATE TABLE col_pt_ds.col_pt_plain (a INT64, b STRING)
+    sql: |-
+      SELECT COUNTIF(is_partitioning_column = 'YES')
+      FROM col_pt_ds.INFORMATION_SCHEMA.COLUMNS
+      WHERE table_name='col_pt_plain'
+    expected:
+      rows:
+        - [0]

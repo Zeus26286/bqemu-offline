@@ -1,6 +1,7 @@
 package contentdata
 
 import (
+	"reflect"
 	"strings"
 	"testing"
 
@@ -107,7 +108,7 @@ func TestRebuildTableSQL(t *testing.T) {
 		{Name: "a", Type: "INT64", NotNull: true},
 		{Name: "b", Type: "STRING", Default: "'q'"},
 		{Name: "s", Type: "STRUCT<`x y` INT64>", NotNull: true, Default: "STRUCT(1)"},
-	}, nil)
+	}, TableLayout{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -116,7 +117,7 @@ func TestRebuildTableSQL(t *testing.T) {
 		t.Errorf("FinishRebuildTableSQL =\n%s\nwant\n%s", got, want)
 	}
 
-	got, err = r.FinishRebuildTableSQL(tmp, dst, nil, nil)
+	got, err = r.FinishRebuildTableSQL(tmp, dst, nil, TableLayout{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -125,7 +126,7 @@ func TestRebuildTableSQL(t *testing.T) {
 	}
 
 	// The clustering columns are kept by both forms of the rebuild.
-	got, err = r.FinishRebuildTableSQL(tmp, dst, []ColumnDefinition{{Name: "a", Type: "INT64"}, {Name: "b", Type: "STRING"}}, []string{"b", "a"})
+	got, err = r.FinishRebuildTableSQL(tmp, dst, []ColumnDefinition{{Name: "a", Type: "INT64"}, {Name: "b", Type: "STRING"}}, TableLayout{Clustering: []string{"b", "a"}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -133,40 +134,43 @@ func TestRebuildTableSQL(t *testing.T) {
 		"INSERT INTO `p.ds.t2` (`a`, `b`) SELECT `a`, `b` FROM `p.ds.tmp`; DROP TABLE `p.ds.tmp`"; got != want {
 		t.Errorf("FinishRebuildTableSQL with clustering =\n%s\nwant\n%s", got, want)
 	}
-	got, err = r.FinishRebuildTableSQL(tmp, dst, nil, []string{"b"})
+	got, err = r.FinishRebuildTableSQL(tmp, dst, nil, TableLayout{PartitionColumn: "a", Clustering: []string{"b"}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if want := "CREATE TABLE `p.ds.t2` CLUSTER BY `b` AS SELECT * FROM `p.ds.tmp`; DROP TABLE `p.ds.tmp`"; got != want {
+	if want := "CREATE TABLE `p.ds.t2` PARTITION BY `a` CLUSTER BY `b` AS SELECT * FROM `p.ds.tmp`; DROP TABLE `p.ds.tmp`"; got != want {
 		t.Errorf("FinishRebuildTableSQL without definitions with clustering =\n%s\nwant\n%s", got, want)
 	}
-	if _, err := r.FinishRebuildTableSQL(tmp, dst, nil, []string{"a`b"}); err == nil {
+	if _, err := r.FinishRebuildTableSQL(tmp, dst, nil, TableLayout{Clustering: []string{"a`b"}}); err == nil {
 		t.Error("FinishRebuildTableSQL accepted a clustering column name with a backtick")
+	}
+	if _, err := r.FinishRebuildTableSQL(tmp, dst, nil, TableLayout{PartitionColumn: "a`b"}); err == nil {
+		t.Error("FinishRebuildTableSQL accepted a partitioning column name with a backtick")
 	}
 
 	// A trailing line comment in a DEFAULT ends at the newline.
-	got, err = r.RestoreTableSpecSQL(src, []ColumnDefinition{{Name: "a", Type: "INT64", Default: "1 --", NotNull: true}, {Name: "b", Type: "STRING"}}, nil)
+	got, err = r.RestoreTableSpecSQL(src, []ColumnDefinition{{Name: "a", Type: "INT64", Default: "1 --", NotNull: true}, {Name: "b", Type: "STRING"}}, TableLayout{})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if want := "CREATE TABLE IF NOT EXISTS `p.ds.t` (`a` INT64 DEFAULT (1 --\n) NOT NULL, `b` STRING)"; got != want {
 		t.Errorf("RestoreTableSpecSQL =\n%s\nwant\n%s", got, want)
 	}
-	got, err = r.RestoreTableSpecSQL(src, []ColumnDefinition{{Name: "a", Type: "INT64"}}, []string{"a"})
+	got, err = r.RestoreTableSpecSQL(src, []ColumnDefinition{{Name: "a", Type: "INT64"}, {Name: "d", Type: "DATE"}}, TableLayout{PartitionColumn: "d", Clustering: []string{"a"}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if want := "CREATE TABLE IF NOT EXISTS `p.ds.t` (`a` INT64) CLUSTER BY `a`"; got != want {
+	if want := "CREATE TABLE IF NOT EXISTS `p.ds.t` (`a` INT64, `d` DATE) PARTITION BY `d` CLUSTER BY `a`"; got != want {
 		t.Errorf("RestoreTableSpecSQL with clustering =\n%s\nwant\n%s", got, want)
 	}
 
 	if _, err := r.RebuildTableSQL(src, tmp, []ProjectedColumn{{Expr: "1", Name: "a`b"}}); err == nil {
 		t.Error("RebuildTableSQL accepted a column name with a backtick")
 	}
-	if _, err := r.FinishRebuildTableSQL(tmp, dst, []ColumnDefinition{{Name: "a\\b", Type: "INT64"}}, nil); err == nil {
+	if _, err := r.FinishRebuildTableSQL(tmp, dst, []ColumnDefinition{{Name: "a\\b", Type: "INT64"}}, TableLayout{}); err == nil {
 		t.Error("FinishRebuildTableSQL accepted a column name with a backslash")
 	}
-	if _, err := r.FinishRebuildTableSQL(tmp, dst, []ColumnDefinition{{Name: "a"}}, nil); err == nil {
+	if _, err := r.FinishRebuildTableSQL(tmp, dst, []ColumnDefinition{{Name: "a"}}, TableLayout{}); err == nil {
 		t.Error("FinishRebuildTableSQL accepted a column without a type")
 	}
 }
@@ -176,14 +180,14 @@ func TestCreateTableLikeSQL(t *testing.T) {
 	dst := &bigqueryv2.TableReference{ProjectId: "p", DatasetId: "ds", TableId: "t"}
 	tmp := &bigqueryv2.TableReference{ProjectId: "p", DatasetId: "ds", TableId: "tmp"}
 
-	got, err := r.CreateTableSQL(dst, []ColumnDefinition{{Name: "a", Type: "INT64", NotNull: true}, {Name: "b", Type: "STRING", Default: "'x'"}}, nil)
+	got, err := r.CreateTableSQL(dst, []ColumnDefinition{{Name: "a", Type: "INT64", NotNull: true}, {Name: "b", Type: "STRING", Default: "'x'"}}, TableLayout{})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if want := "CREATE TABLE `p.ds.t` (`a` INT64 NOT NULL, `b` STRING DEFAULT ('x'\n))"; got != want {
 		t.Errorf("CreateTableSQL =\n%s\nwant\n%s", got, want)
 	}
-	if _, err := r.CreateTableSQL(dst, nil, nil); err == nil {
+	if _, err := r.CreateTableSQL(dst, nil, TableLayout{}); err == nil {
 		t.Error("CreateTableSQL accepted a table without columns")
 	}
 
@@ -240,5 +244,29 @@ func TestFieldDDLType(t *testing.T) {
 		if got, ok := FieldDDLType(field); ok {
 			t.Errorf("FieldDDLType(%+v) = %q, want not ok", field, got)
 		}
+	}
+}
+
+func TestTableLayoutOf(t *testing.T) {
+	for _, c := range []struct {
+		name  string
+		table *bigqueryv2.Table
+		want  TableLayout
+	}{
+		{"nil", nil, TableLayout{}},
+		{"unpartitioned", &bigqueryv2.Table{}, TableLayout{}},
+		{"ingestion time", &bigqueryv2.Table{TimePartitioning: &bigqueryv2.TimePartitioning{Type: "DAY"}}, TableLayout{}},
+		{"time column", &bigqueryv2.Table{TimePartitioning: &bigqueryv2.TimePartitioning{Type: "DAY", Field: "dt"}}, TableLayout{PartitionColumn: "dt"}},
+		{"range", &bigqueryv2.Table{RangePartitioning: &bigqueryv2.RangePartitioning{Field: "id"}}, TableLayout{PartitionColumn: "id"}},
+		{"clustered", &bigqueryv2.Table{
+			TimePartitioning: &bigqueryv2.TimePartitioning{Type: "DAY", Field: "dt"},
+			Clustering:       &bigqueryv2.Clustering{Fields: []string{"b", "a"}},
+		}, TableLayout{PartitionColumn: "dt", Clustering: []string{"b", "a"}}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			if got := TableLayoutOf(c.table); !reflect.DeepEqual(got, c.want) {
+				t.Errorf("TableLayoutOf = %+v, want %+v", got, c.want)
+			}
+		})
 	}
 }

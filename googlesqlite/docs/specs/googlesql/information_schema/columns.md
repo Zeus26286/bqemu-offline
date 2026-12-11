@@ -25,6 +25,11 @@ and whether the column is nullable.
 - `data_type STRING`
 - `is_nullable STRING`
 - `ordinal_position INT64`
+- `is_partitioning_column STRING` — `YES` for the column of the
+  table's `PARTITION BY` clause (also when it is wrapped, as in
+  `DATE(ts)` or `RANGE_BUCKET(id, ...)`), `NO` otherwise. A table
+  partitioned by ingestion time (`_PARTITIONTIME` / `_PARTITIONDATE`)
+  has no partitioning column; the pseudo-columns are not listed.
 - `clustering_ordinal_position INT64` — the 1-indexed offset of the
   column within the table's `CLUSTER BY` columns; `NULL` if the column
   is not a clustering column or the table is not clustered.

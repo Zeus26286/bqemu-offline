@@ -109,6 +109,7 @@ func TestDDLMetadata(t *testing.T) {
 		{"create_table_partitioning_types", testCreateTablePartitioningTypes},
 		{"create_table_clustering", testCreateTableClusteringMetadata},
 		{"clustering_ordinal_position", testClusteringOrdinalPosition},
+		{"partitioning_column", testPartitioningColumn},
 		{"create_table_options", testCreateTableOptionsMetadata},
 		{"create_table_column", testCreateTableColumnMetadata},
 		{"create_table_primary_key", testCreateTablePrimaryKeyMetadata},
@@ -143,6 +144,7 @@ func TestDDLMetadata(t *testing.T) {
 		{"table_not_found_suggestion", testTableNotFoundSuggestion},
 		{"alter_rebuild_of_api_table", testAlterRebuildOfAPITable},
 		{"clustering_ordinal_position_api_table", testClusteringOrdinalPositionOfAPITable},
+		{"partitioning_column_api_table", testPartitioningColumnOfAPITable},
 		{"alter_key_columns_of_ddl_table", testAlterKeyColumnsOfDDLTable},
 		{"create_table_like_errors", testCreateTableLikeErrors},
 		{"create_table_like_api_table", testCreateTableLikeOfAPITable},
@@ -276,6 +278,85 @@ func testClusteringOrdinalPosition(t *testing.T, env *ddlTestEnv, mode, ds strin
 		{"amount", int64(1)},
 		{"note", nil},
 	})
+}
+
+// assertPartitioningColumn checks the is_partitioning_column that
+// INFORMATION_SCHEMA.COLUMNS reports for every column of a table, in column
+// order.
+func assertPartitioningColumn(t *testing.T, env *ddlTestEnv, ds, table string, want [][]bigquery.Value) {
+	t.Helper()
+	got := env.mustRead(t, "SELECT column_name, is_partitioning_column FROM "+ds+".INFORMATION_SCHEMA.COLUMNS WHERE table_name = '"+table+"' ORDER BY ordinal_position")
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("%s is_partitioning_column: got %v, want %v", table, got, want)
+	}
+}
+
+// testPartitioningColumn checks that INFORMATION_SCHEMA.COLUMNS reports the
+// column of the PARTITION BY clause, for every form of the clause, and keeps
+// it when CREATE TABLE IF NOT EXISTS hits the existing table and when ALTER
+// TABLE rebuilds or CREATE TABLE LIKE copies it.
+func testPartitioningColumn(t *testing.T, env *ddlTestEnv, mode, ds string) {
+	const create = "CREATE TABLE IF NOT EXISTS %s.ptcol (dt DATE, external_alert_id STRING, legal_entity STRING, country STRING) PARTITION BY dt CLUSTER BY external_alert_id, legal_entity, country"
+	want := [][]bigquery.Value{{"dt", "YES"}, {"external_alert_id", "NO"}, {"legal_entity", "NO"}, {"country", "NO"}}
+	env.mustExec(t, mode, fmt.Sprintf(create, ds))
+	assertPartitioningColumn(t, env, ds, "ptcol", want)
+	env.mustExec(t, mode, fmt.Sprintf(create, ds))
+	assertPartitioningColumn(t, env, ds, "ptcol", want)
+	env.mustExec(t, mode, "ALTER TABLE "+ds+".ptcol ADD COLUMN note STRING")
+	want = append(want, []bigquery.Value{"note", "NO"})
+	assertPartitioningColumn(t, env, ds, "ptcol", want)
+	assertClusteringOrdinals(t, env, ds, "ptcol", [][]bigquery.Value{
+		{"dt", nil}, {"external_alert_id", int64(1)}, {"legal_entity", int64(2)}, {"country", int64(3)}, {"note", nil},
+	})
+	env.mustExec(t, mode, "CREATE TABLE "+ds+".ptcol_like LIKE "+ds+".ptcol")
+	assertPartitioningColumn(t, env, ds, "ptcol_like", want)
+
+	for table, c := range map[string]struct {
+		ddl  string
+		want [][]bigquery.Value
+	}{
+		"pt_date":   {"(ts TIMESTAMP, a INT64) PARTITION BY DATE(ts)", [][]bigquery.Value{{"ts", "YES"}, {"a", "NO"}}},
+		"pt_trunc":  {"(ts TIMESTAMP, a INT64) PARTITION BY TIMESTAMP_TRUNC(ts, HOUR)", [][]bigquery.Value{{"ts", "YES"}, {"a", "NO"}}},
+		"pt_range":  {"(a STRING, id INT64) PARTITION BY RANGE_BUCKET(id, GENERATE_ARRAY(0, 100, 10))", [][]bigquery.Value{{"a", "NO"}, {"id", "YES"}}},
+		"pt_ingest": {"(a INT64, b STRING) PARTITION BY _PARTITIONDATE", [][]bigquery.Value{{"a", "NO"}, {"b", "NO"}}},
+		"pt_none":   {"(a INT64, b STRING)", [][]bigquery.Value{{"a", "NO"}, {"b", "NO"}}},
+		"pt_ctas":   {"PARTITION BY dt AS SELECT 1 AS a, DATE '2024-01-01' AS dt", [][]bigquery.Value{{"a", "NO"}, {"dt", "YES"}}},
+	} {
+		env.mustExec(t, mode, "CREATE TABLE "+ds+"."+table+" "+c.ddl)
+		assertPartitioningColumn(t, env, ds, table, c.want)
+	}
+}
+
+// testPartitioningColumnOfAPITable checks that INFORMATION_SCHEMA.COLUMNS
+// reports the partitioning column of a table created by tables.insert, also
+// after ALTER TABLE rebuilds it.
+func testPartitioningColumnOfAPITable(t *testing.T, env *ddlTestEnv) {
+	if err := env.client.Dataset("dataset1").Table("ptapi").Create(env.ctx, &bigquery.TableMetadata{
+		Schema: bigquery.Schema{
+			{Name: "a", Type: bigquery.IntegerFieldType},
+			{Name: "ts", Type: bigquery.TimestampFieldType},
+		},
+		TimePartitioning: &bigquery.TimePartitioning{Type: bigquery.DayPartitioningType, Field: "ts"},
+		Clustering:       &bigquery.Clustering{Fields: []string{"a"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	assertPartitioningColumn(t, env, "dataset1", "ptapi", [][]bigquery.Value{{"a", "NO"}, {"ts", "YES"}})
+	env.mustExec(t, "jobs.insert", "INSERT INTO dataset1.ptapi (a, ts) VALUES (1, CURRENT_TIMESTAMP())")
+	env.mustExec(t, "jobs.insert", "ALTER TABLE dataset1.ptapi ADD COLUMN c STRING")
+	assertPartitioningColumn(t, env, "dataset1", "ptapi", [][]bigquery.Value{{"a", "NO"}, {"ts", "YES"}, {"c", "NO"}})
+	assertClusteringOrdinals(t, env, "dataset1", "ptapi", [][]bigquery.Value{{"a", int64(1)}, {"ts", nil}, {"c", nil}})
+	if rows := env.mustRead(t, "SELECT a FROM dataset1.ptapi"); !reflect.DeepEqual(rows, [][]bigquery.Value{{int64(1)}}) {
+		t.Fatalf("rows: got %v", rows)
+	}
+
+	if err := env.client.Dataset("dataset1").Table("ptapi_ingest").Create(env.ctx, &bigquery.TableMetadata{
+		Schema:           bigquery.Schema{{Name: "a", Type: bigquery.IntegerFieldType}},
+		TimePartitioning: &bigquery.TimePartitioning{Type: bigquery.DayPartitioningType},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	assertPartitioningColumn(t, env, "dataset1", "ptapi_ingest", [][]bigquery.Value{{"a", "NO"}})
 }
 
 // testClusteringOrdinalPositionOfAPITable checks that INFORMATION_SCHEMA.

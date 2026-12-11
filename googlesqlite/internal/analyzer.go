@@ -592,12 +592,23 @@ func applyIngestionPartitionRewrite(query string) string {
 // Detects the clause by an outer-paren depth scan: matches PARTITION
 // BY only at depth 0 so a `WITH t(x) AS (... PARTITION BY ...)`
 // inside an OVER clause is left alone.
+//
+// In a CREATE TABLE statement whose expression partitions by a column
+// (`dt`, `DATE(ts)`, `TIMESTAMP_TRUNC(ts, DAY)`, `RANGE_BUCKET(id,
+// ...)`), the clause is reduced to `PARTITION BY <column>` instead of
+// being removed: the analyzer resolves the bare column reference, and
+// the table spec records it as the partitioning column reported by
+// INFORMATION_SCHEMA.COLUMNS.is_partitioning_column. Ingestion-time
+// partitioning (`_PARTITIONTIME` / `_PARTITIONDATE`) has no column and
+// is removed as before.
 func stripPartitionByClause(query string) string {
 	upper := strings.ToUpper(query)
 	var b strings.Builder
 	b.Grow(len(query))
 	i := 0
 	depth := 0
+	// stmtStart is the offset of the current top-level statement.
+	stmtStart := 0
 	for i < len(query) {
 		c := query[i]
 		if c == '\'' || c == '"' || c == '`' {
@@ -628,6 +639,12 @@ func stripPartitionByClause(query string) string {
 			i++
 			continue
 		}
+		if c == ';' && depth == 0 {
+			stmtStart = i + 1
+			b.WriteByte(c)
+			i++
+			continue
+		}
 		if depth == 0 && i+9 <= len(query) && upper[i:i+9] == "PARTITION" &&
 			(i == 0 || !isIdentCont(query[i-1])) &&
 			i+9 < len(query) && (query[i+9] == ' ' || query[i+9] == '\t' || query[i+9] == '\n') {
@@ -642,6 +659,7 @@ func stripPartitionByClause(query string) string {
 				// runs until the next top-level keyword (CLUSTER,
 				// OPTIONS, AS, ;) or end of statement.
 				k += 2
+				exprStart := k
 				exprDepth := 0
 				for k < len(query) {
 					ch := query[k]
@@ -679,6 +697,13 @@ func stripPartitionByClause(query string) string {
 					}
 					k++
 				}
+				if createTablePrefixRe.MatchString(upper[stmtStart:i]) {
+					if col := partitionExprColumn(query[exprStart:k]); col != "" {
+						b.WriteString("PARTITION BY ")
+						b.WriteString(col)
+						b.WriteByte(' ')
+					}
+				}
 				i = k
 				continue
 			}
@@ -687,6 +712,74 @@ func stripPartitionByClause(query string) string {
 		i++
 	}
 	return b.String()
+}
+
+// createTablePrefixRe matches the text of a CREATE TABLE statement up
+// to its PARTITION BY clause (upper-cased).
+var createTablePrefixRe = regexp.MustCompile(`^\s*CREATE\s+(OR\s+REPLACE\s+)?TABLE\s`)
+
+// partitionDateParts are the date-part keywords that may appear as
+// arguments of a PARTITION BY expression (`TIMESTAMP_TRUNC(ts, DAY)`)
+// and are not column references.
+var partitionDateParts = map[string]bool{
+	"HOUR": true, "DAY": true, "WEEK": true, "MONTH": true, "QUARTER": true, "YEAR": true,
+}
+
+// partitionExprColumn returns the column a PARTITION BY expression
+// partitions by, in the form it was written (backticks included), or
+// an empty string when the expression references no column or uses an
+// ingestion-time pseudo-column. The column is the first identifier
+// that is neither a function name nor a date part: BigQuery allows
+// only `col`, `DATE(col)`, `DATETIME_TRUNC / TIMESTAMP_TRUNC /
+// DATE_TRUNC(col, part)` and `RANGE_BUCKET(col, GENERATE_ARRAY(...))`,
+// in all of which the column comes first.
+func partitionExprColumn(expr string) string {
+	i := 0
+	for i < len(expr) {
+		c := expr[i]
+		switch {
+		case c == '\'' || c == '"':
+			i = scanStringLiteral(expr, i)
+		case c == '`':
+			end := strings.IndexByte(expr[i+1:], '`')
+			if end < 0 {
+				return ""
+			}
+			name := expr[i+1 : i+1+end]
+			if name == "" || strings.HasPrefix(strings.ToUpper(name), "_PARTITION") {
+				return ""
+			}
+			return expr[i : i+end+2]
+		case isIdentStart(c):
+			j := i + 1
+			for j < len(expr) && isIdentCont(expr[j]) {
+				j++
+			}
+			word := expr[i:j]
+			k := j
+			for k < len(expr) && (expr[k] == ' ' || expr[k] == '\t' || expr[k] == '\n' || expr[k] == '\r') {
+				k++
+			}
+			upperWord := strings.ToUpper(word)
+			switch {
+			case k < len(expr) && expr[k] == '(':
+				// A function name.
+			case partitionDateParts[upperWord]:
+			case strings.HasPrefix(upperWord, "_PARTITION"):
+				return ""
+			default:
+				return word
+			}
+			i = j
+		case c >= '0' && c <= '9':
+			// A numeric literal (e.g. inside GENERATE_ARRAY) comes
+			// after the column; without a column first there is none.
+			return ""
+		default:
+			i++
+		}
+	}
+	return ""
 }
 
 // applyMixedParameterRewrite supports queries that combine positional
