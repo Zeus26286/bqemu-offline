@@ -329,3 +329,94 @@ func TestScriptReleasesIntermediateRows(t *testing.T) {
 		})
 	}
 }
+
+// TestScriptExpressionNestedAggregates checks the expressions the driver
+// evaluates itself (ASSERT, IF conditions, DECLARE defaults and SET)
+// when they hold an ARRAY_AGG(... ORDER BY ...) over a subquery whose
+// own aggregate gets the same generated column name ($agg1). Such an
+// expression ran as a standalone query but failed in a script with
+// `near "AS": syntax error`, because its columns were matched by name
+// alone.
+func TestScriptExpressionNestedAggregates(t *testing.T) {
+	t.Parallel()
+	// Rows a (pos 1) and b (pos 2), plus c at MAX(pos) + 1 = 3, in pos
+	// order.
+	const sub = "(SELECT TO_JSON_STRING(ARRAY_AGG(STRUCT(name) ORDER BY pos)) " +
+		"FROM (SELECT name, pos FROM sena_t UNION ALL SELECT 'c', MAX(pos) + 1 FROM sena_t))"
+	const want = `[{"name":"a"},{"name":"b"},{"name":"c"}]`
+	cases := []struct {
+		name    string
+		query   string
+		want    string
+		wantErr string
+	}{
+		{
+			name:  "ASSERT that holds",
+			query: "ASSERT " + sub + " = '" + want + "' AS 'differs'; SELECT 'ok'",
+			want:  "ok",
+		},
+		{
+			name:  "ASSERT comparing two subqueries",
+			query: "ASSERT " + sub + " = " + sub + " AS 'differs'; SELECT 'ok'",
+			want:  "ok",
+		},
+		{
+			name:    "ASSERT that fails",
+			query:   "ASSERT " + sub + " = '[]' AS 'differs'; SELECT 'not reached'",
+			wantErr: "differs",
+		},
+		{
+			name:  "IF condition",
+			query: "DECLARE r STRING DEFAULT 'no'; IF " + sub + " = '" + want + "' THEN SET r = 'yes'; END IF; SELECT r",
+			want:  "yes",
+		},
+		{
+			name:  "DECLARE default",
+			query: "DECLARE s STRING DEFAULT " + sub + "; SELECT s",
+			want:  want,
+		},
+		{
+			name:  "SET",
+			query: "DECLARE s STRING; SET s = " + sub + "; SELECT s",
+			want:  want,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			db, err := sql.Open("googlesqlite", ":memory:")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			ctx := context.Background()
+			conn, err := db.Conn(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.Close()
+			for _, q := range []string{
+				"CREATE TABLE sena_t (name STRING, pos INT64)",
+				"INSERT INTO sena_t (name, pos) VALUES ('a', 1), ('b', 2)",
+			} {
+				if _, err := conn.ExecContext(ctx, q); err != nil {
+					t.Fatal(err)
+				}
+			}
+			var got string
+			err = conn.QueryRowContext(ctx, tc.query).Scan(&got)
+			if tc.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("got error %v, want one containing %q", err, tc.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got != tc.want {
+				t.Fatalf("got %q, want %q", got, tc.want)
+			}
+		})
+	}
+}

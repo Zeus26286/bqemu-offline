@@ -686,6 +686,15 @@ func (a *Analyzer) evalScriptValue(ctx context.Context, conn *Conn, sel string, 
 	qctx := a.context(ctx, env.funcMap, env.tvfMap)
 	qctx = withSystemVars(qctx, conn.systemVars)
 	qctx = withConn(qctx, conn)
+	// Name the columns of the formatted query by column ID, as for a
+	// query statement (newBuiltinStmtAction). The formatter matches
+	// computed columns to their references by name, and the analyzer's
+	// generated names ($col1, $agg1, ...) repeat in nested scopes: e.g.
+	// the ARRAY_AGG(... ORDER BY ...) of a subquery over a UNION ALL
+	// whose branch has its own MAX(...) both get $agg1. By name alone
+	// the inner reference took the outer column's definition and the
+	// SQLite query failed with `near "AS": syntax error`.
+	qctx = withUseColumnID(qctx)
 	action, err := a.newQueryStmtAction(qctx, resolved.sql, env.args, queryNode)
 	if err != nil {
 		return nil, nil, err
