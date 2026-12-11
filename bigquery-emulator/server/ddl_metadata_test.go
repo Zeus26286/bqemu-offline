@@ -108,6 +108,7 @@ func TestDDLMetadata(t *testing.T) {
 		{"create_table_partitioning", testCreateTablePartitioningMetadata},
 		{"create_table_partitioning_types", testCreateTablePartitioningTypes},
 		{"create_table_clustering", testCreateTableClusteringMetadata},
+		{"clustering_ordinal_position", testClusteringOrdinalPosition},
 		{"create_table_options", testCreateTableOptionsMetadata},
 		{"create_table_column", testCreateTableColumnMetadata},
 		{"create_table_primary_key", testCreateTablePrimaryKeyMetadata},
@@ -141,6 +142,7 @@ func TestDDLMetadata(t *testing.T) {
 		{"create_already_exists", testCreateTableAlreadyExists},
 		{"table_not_found_suggestion", testTableNotFoundSuggestion},
 		{"alter_rebuild_of_api_table", testAlterRebuildOfAPITable},
+		{"clustering_ordinal_position_api_table", testClusteringOrdinalPositionOfAPITable},
 		{"alter_key_columns_of_ddl_table", testAlterKeyColumnsOfDDLTable},
 		{"create_table_like_errors", testCreateTableLikeErrors},
 		{"create_table_like_api_table", testCreateTableLikeOfAPITable},
@@ -230,6 +232,70 @@ func testCreateTableClusteringMetadata(t *testing.T, env *ddlTestEnv, mode, ds s
 	if md.TimePartitioning == nil || md.TimePartitioning.Field != "ts" {
 		t.Fatalf("timePartitioning: got %+v", md.TimePartitioning)
 	}
+}
+
+// assertClusteringOrdinals checks the clustering_ordinal_position that
+// INFORMATION_SCHEMA.COLUMNS reports for every column of a table, in column
+// order: a 1-based position for a clustering column, NULL for the others.
+func assertClusteringOrdinals(t *testing.T, env *ddlTestEnv, ds, table string, want [][]bigquery.Value) {
+	t.Helper()
+	got := env.mustRead(t, "SELECT column_name, clustering_ordinal_position FROM "+ds+".INFORMATION_SCHEMA.COLUMNS WHERE table_name = '"+table+"' ORDER BY ordinal_position")
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("%s clustering_ordinal_position: got %v, want %v", table, got, want)
+	}
+}
+
+// testClusteringOrdinalPosition checks that INFORMATION_SCHEMA.COLUMNS
+// reports the CLUSTER BY columns of a table, and keeps them when CREATE
+// TABLE IF NOT EXISTS hits the existing table and when ALTER TABLE rebuilds
+// it.
+func testClusteringOrdinalPosition(t *testing.T, env *ddlTestEnv, mode, ds string) {
+	const create = "CREATE TABLE IF NOT EXISTS %s.clord (dt DATE, external_alert_id STRING, legal_entity STRING, country STRING, amount INT64) PARTITION BY dt CLUSTER BY external_alert_id, legal_entity, country"
+	want := [][]bigquery.Value{
+		{"dt", nil},
+		{"external_alert_id", int64(1)},
+		{"legal_entity", int64(2)},
+		{"country", int64(3)},
+		{"amount", nil},
+	}
+	env.mustExec(t, mode, fmt.Sprintf(create, ds))
+	assertClusteringOrdinals(t, env, ds, "clord", want)
+	env.mustExec(t, mode, fmt.Sprintf(create, ds))
+	assertClusteringOrdinals(t, env, ds, "clord", want)
+	env.mustExec(t, mode, "ALTER TABLE "+ds+".clord ADD COLUMN note STRING")
+	assertClusteringOrdinals(t, env, ds, "clord", append(want, []bigquery.Value{"note", nil}))
+
+	env.mustExec(t, mode, "CREATE TABLE "+ds+".clord_like LIKE "+ds+".clord")
+	assertClusteringOrdinals(t, env, ds, "clord_like", append(want, []bigquery.Value{"note", nil}))
+	env.mustExec(t, mode, "CREATE TABLE "+ds+".clord_like2 LIKE "+ds+".clord CLUSTER BY amount")
+	assertClusteringOrdinals(t, env, ds, "clord_like2", [][]bigquery.Value{
+		{"dt", nil},
+		{"external_alert_id", nil},
+		{"legal_entity", nil},
+		{"country", nil},
+		{"amount", int64(1)},
+		{"note", nil},
+	})
+}
+
+// testClusteringOrdinalPositionOfAPITable checks that INFORMATION_SCHEMA.
+// COLUMNS reports the clustering of a table created by tables.insert.
+func testClusteringOrdinalPositionOfAPITable(t *testing.T, env *ddlTestEnv) {
+	if err := env.client.Dataset("dataset1").Table("clapi").Create(env.ctx, &bigquery.TableMetadata{
+		Schema: bigquery.Schema{
+			{Name: "a", Type: bigquery.IntegerFieldType},
+			{Name: "b", Type: bigquery.StringFieldType},
+			{Name: "c", Type: bigquery.StringFieldType},
+		},
+		Clustering: &bigquery.Clustering{Fields: []string{"c", "a"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	assertClusteringOrdinals(t, env, "dataset1", "clapi", [][]bigquery.Value{
+		{"a", int64(2)},
+		{"b", nil},
+		{"c", int64(1)},
+	})
 }
 
 func testCreateTableOptionsMetadata(t *testing.T, env *ddlTestEnv, mode, ds string) {

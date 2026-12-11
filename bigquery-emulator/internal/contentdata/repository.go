@@ -175,7 +175,34 @@ func (r *Repository) createTableSQL(table *bigqueryv2.Table, ifNotExists bool) (
 	if ifNotExists {
 		stmt = "CREATE TABLE IF NOT EXISTS"
 	}
-	return fmt.Sprintf("%s `%s` (%s)", stmt, tablePath, strings.Join(fields, ",")), nil
+	var clustering []string
+	if table.Clustering != nil {
+		clustering = table.Clustering.Fields
+	}
+	clusterBy, err := clusterByClause(clustering)
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("%s `%s` (%s)%s", stmt, tablePath, strings.Join(fields, ","), clusterBy), nil
+}
+
+// clusterByClause returns the CLUSTER BY clause, with a leading space, that
+// gives a table the given clustering columns, or an empty string for none.
+// googlesqlite does not cluster rows physically, but records the columns in
+// the table spec, where INFORMATION_SCHEMA.COLUMNS reports them as
+// clustering_ordinal_position.
+func clusterByClause(clustering []string) (string, error) {
+	if len(clustering) == 0 {
+		return "", nil
+	}
+	cols := make([]string, 0, len(clustering))
+	for _, name := range clustering {
+		if err := validateIdent("clustering column", name); err != nil {
+			return "", err
+		}
+		cols = append(cols, fmt.Sprintf("`%s`", escapeIdent(name)))
+	}
+	return " CLUSTER BY " + strings.Join(cols, ", "), nil
 }
 
 // RefreshCatalog makes googlesqlite rebuild its analyzer catalog from the
@@ -289,8 +316,9 @@ func (r *Repository) RebuildTableSQL(src, tmp *bigqueryv2.TableReference, projec
 // that creates dst with the given column definitions, copies the rows of tmp
 // into it and drops tmp. The columns of tmp must have the names and the
 // order of columns. With no column definitions, dst is created by CREATE
-// TABLE ... AS SELECT and has no column constraints.
-func (r *Repository) FinishRebuildTableSQL(tmp, dst *bigqueryv2.TableReference, columns []ColumnDefinition) (string, error) {
+// TABLE ... AS SELECT and has no column constraints. clustering are the
+// clustering columns of dst.
+func (r *Repository) FinishRebuildTableSQL(tmp, dst *bigqueryv2.TableReference, columns []ColumnDefinition, clustering []string) (string, error) {
 	tmpPath, err := r.tablePath(tmp.ProjectId, tmp.DatasetId, tmp.TableId)
 	if err != nil {
 		return "", err
@@ -299,10 +327,14 @@ func (r *Repository) FinishRebuildTableSQL(tmp, dst *bigqueryv2.TableReference, 
 	if err != nil {
 		return "", err
 	}
+	clusterBy, err := clusterByClause(clustering)
+	if err != nil {
+		return "", err
+	}
 	if len(columns) == 0 {
 		return fmt.Sprintf(
-			"CREATE TABLE `%s` AS SELECT * FROM `%s`; DROP TABLE `%s`",
-			dstPath, tmpPath, tmpPath,
+			"CREATE TABLE `%s`%s AS SELECT * FROM `%s`; DROP TABLE `%s`",
+			dstPath, clusterBy, tmpPath, tmpPath,
 		), nil
 	}
 	defs, names, err := columnDefinitions(columns)
@@ -311,16 +343,17 @@ func (r *Repository) FinishRebuildTableSQL(tmp, dst *bigqueryv2.TableReference, 
 	}
 	nameList := strings.Join(names, ", ")
 	return fmt.Sprintf(
-		"CREATE TABLE `%s` (%s); INSERT INTO `%s` (%s) SELECT %s FROM `%s`; DROP TABLE `%s`",
-		dstPath, defs, dstPath, nameList, nameList, tmpPath, tmpPath,
+		"CREATE TABLE `%s` (%s)%s; INSERT INTO `%s` (%s) SELECT %s FROM `%s`; DROP TABLE `%s`",
+		dstPath, defs, clusterBy, dstPath, nameList, nameList, tmpPath, tmpPath,
 	), nil
 }
 
 // RestoreTableSpecSQL returns a CREATE TABLE IF NOT EXISTS statement for a
 // table that exists in SQLite. SQLite leaves the table alone, while
 // googlesqlite records the given column definitions as the table's spec
-// (see RestoreTableSpec), including their constraints.
-func (r *Repository) RestoreTableSpecSQL(ref *bigqueryv2.TableReference, columns []ColumnDefinition) (string, error) {
+// (see RestoreTableSpec), including their constraints, and the given
+// clustering columns.
+func (r *Repository) RestoreTableSpecSQL(ref *bigqueryv2.TableReference, columns []ColumnDefinition, clustering []string) (string, error) {
 	path, err := r.tablePath(ref.ProjectId, ref.DatasetId, ref.TableId)
 	if err != nil {
 		return "", err
@@ -332,12 +365,16 @@ func (r *Repository) RestoreTableSpecSQL(ref *bigqueryv2.TableReference, columns
 	if err != nil {
 		return "", err
 	}
-	return fmt.Sprintf("CREATE TABLE IF NOT EXISTS `%s` (%s)", path, defs), nil
+	clusterBy, err := clusterByClause(clustering)
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("CREATE TABLE IF NOT EXISTS `%s` (%s)%s", path, defs, clusterBy), nil
 }
 
 // CreateTableSQL returns a CREATE TABLE statement for ref with the given
-// column definitions.
-func (r *Repository) CreateTableSQL(ref *bigqueryv2.TableReference, columns []ColumnDefinition) (string, error) {
+// column definitions and clustering columns.
+func (r *Repository) CreateTableSQL(ref *bigqueryv2.TableReference, columns []ColumnDefinition, clustering []string) (string, error) {
 	path, err := r.tablePath(ref.ProjectId, ref.DatasetId, ref.TableId)
 	if err != nil {
 		return "", err
@@ -349,7 +386,11 @@ func (r *Repository) CreateTableSQL(ref *bigqueryv2.TableReference, columns []Co
 	if err != nil {
 		return "", err
 	}
-	return fmt.Sprintf("CREATE TABLE `%s` (%s)", path, defs), nil
+	clusterBy, err := clusterByClause(clustering)
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("CREATE TABLE `%s` (%s)%s", path, defs, clusterBy), nil
 }
 
 // CreateTableAsQuerySQL returns a CREATE TABLE ... AS SELECT statement that

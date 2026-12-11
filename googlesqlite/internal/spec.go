@@ -133,6 +133,10 @@ type TableSpec struct {
 	// INFORMATION_SCHEMA.TABLE_OPTIONS view surfaces them
 	// one-row-per-(table, option).
 	Options []*tableOptionSpec `json:"options,omitempty"`
+	// ClusteringColumns are the CLUSTER BY columns in clustering
+	// order. INFORMATION_SCHEMA.COLUMNS reports each one's 1-based
+	// offset in this list as clustering_ordinal_position.
+	ClusteringColumns []string `json:"clusteringColumns,omitempty"`
 }
 
 // TableOptionSpec captures a single CREATE TABLE OPTIONS entry. Type
@@ -708,7 +712,38 @@ func newTableSpecWithQuery(ctx context.Context, namePath *NamePath, query string
 		Options:    newTableOptionsFromResolved(m1(stmt.OptionList())),
 		UpdatedAt:  now,
 		CreatedAt:  now,
+
+		ClusteringColumns: newClusteringColumns(m1(stmt.ClusterByList())),
 	}
+}
+
+// newClusteringColumns extracts the column names of a CLUSTER BY
+// list. BigQuery accepts only plain column references there, so any
+// other expression shape is skipped.
+func newClusteringColumns(exprs []googlesql.ResolvedExprNode) []string {
+	if len(exprs) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(exprs))
+	for _, expr := range exprs {
+		ref, ok := expr.(*googlesql.ResolvedColumnRef)
+		if !ok || ref == nil {
+			continue
+		}
+		col, err := ref.Column()
+		if err != nil || col == nil {
+			continue
+		}
+		name, err := col.Name()
+		if err != nil || name == "" {
+			continue
+		}
+		out = append(out, name)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
 }
 
 // normaliseStringLiteralQuotes rewrites a double-quoted STRING
@@ -864,6 +899,8 @@ func newTableAsSelectSpec(ctx context.Context, namePath *NamePath, query string,
 		Query:      fmt.Sprintf("SELECT %s FROM (%s)", strings.Join(outputColumns, ","), query),
 		UpdatedAt:  now,
 		CreatedAt:  now,
+
+		ClusteringColumns: newClusteringColumns(m1(stmt.ClusterByList())),
 	}
 }
 

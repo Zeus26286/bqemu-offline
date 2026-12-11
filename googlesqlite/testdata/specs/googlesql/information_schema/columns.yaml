@@ -14,3 +14,44 @@ cases:
         - ['col_a']
         - ['col_b']
         - ['col_c']
+  # clustering_ordinal_position is "the 1-indexed offset of the column
+  # within the table's clustering columns; the value is NULL if the table
+  # is not a clustered table" (BigQuery INFORMATION_SCHEMA.COLUMNS reference).
+  - desc: COLUMNS reports clustering_ordinal_position for CLUSTER BY columns
+    setup:
+      - CREATE TABLE IF NOT EXISTS col_cl_ds.col_cl_tbl (dt DATE, external_alert_id STRING, legal_entity STRING, country STRING, amount INT64) PARTITION BY dt CLUSTER BY external_alert_id, legal_entity, country
+    sql: |-
+      SELECT column_name, clustering_ordinal_position
+      FROM col_cl_ds.INFORMATION_SCHEMA.COLUMNS
+      WHERE table_name='col_cl_tbl'
+      ORDER BY ordinal_position
+    expected:
+      rows:
+        - ['dt', null]
+        - ['external_alert_id', 1]
+        - ['legal_entity', 2]
+        - ['country', 3]
+        - ['amount', null]
+  - desc: COLUMNS reports clustering_ordinal_position for CREATE TABLE AS SELECT
+    setup:
+      - CREATE TABLE col_cl_ds.col_cl_ctas CLUSTER BY b, a AS SELECT 1 AS a, 'x' AS b, 2.0 AS c
+    sql: |-
+      SELECT column_name, clustering_ordinal_position
+      FROM col_cl_ds.INFORMATION_SCHEMA.COLUMNS
+      WHERE table_name='col_cl_ctas'
+      ORDER BY ordinal_position
+    expected:
+      rows:
+        - ['a', 2]
+        - ['b', 1]
+        - ['c', null]
+  - desc: clustering_ordinal_position is NULL for every column of an unclustered table
+    setup:
+      - CREATE TABLE col_cl_ds.col_cl_plain (a INT64, b STRING)
+    sql: |-
+      SELECT COUNTIF(clustering_ordinal_position IS NOT NULL)
+      FROM col_cl_ds.INFORMATION_SCHEMA.COLUMNS
+      WHERE table_name='col_cl_plain'
+    expected:
+      rows:
+        - [0]

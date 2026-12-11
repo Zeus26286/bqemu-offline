@@ -107,7 +107,7 @@ func TestRebuildTableSQL(t *testing.T) {
 		{Name: "a", Type: "INT64", NotNull: true},
 		{Name: "b", Type: "STRING", Default: "'q'"},
 		{Name: "s", Type: "STRUCT<`x y` INT64>", NotNull: true, Default: "STRUCT(1)"},
-	})
+	}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -116,7 +116,7 @@ func TestRebuildTableSQL(t *testing.T) {
 		t.Errorf("FinishRebuildTableSQL =\n%s\nwant\n%s", got, want)
 	}
 
-	got, err = r.FinishRebuildTableSQL(tmp, dst, nil)
+	got, err = r.FinishRebuildTableSQL(tmp, dst, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -124,22 +124,49 @@ func TestRebuildTableSQL(t *testing.T) {
 		t.Errorf("FinishRebuildTableSQL without definitions =\n%s\nwant\n%s", got, want)
 	}
 
+	// The clustering columns are kept by both forms of the rebuild.
+	got, err = r.FinishRebuildTableSQL(tmp, dst, []ColumnDefinition{{Name: "a", Type: "INT64"}, {Name: "b", Type: "STRING"}}, []string{"b", "a"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := "CREATE TABLE `p.ds.t2` (`a` INT64, `b` STRING) CLUSTER BY `b`, `a`; " +
+		"INSERT INTO `p.ds.t2` (`a`, `b`) SELECT `a`, `b` FROM `p.ds.tmp`; DROP TABLE `p.ds.tmp`"; got != want {
+		t.Errorf("FinishRebuildTableSQL with clustering =\n%s\nwant\n%s", got, want)
+	}
+	got, err = r.FinishRebuildTableSQL(tmp, dst, nil, []string{"b"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := "CREATE TABLE `p.ds.t2` CLUSTER BY `b` AS SELECT * FROM `p.ds.tmp`; DROP TABLE `p.ds.tmp`"; got != want {
+		t.Errorf("FinishRebuildTableSQL without definitions with clustering =\n%s\nwant\n%s", got, want)
+	}
+	if _, err := r.FinishRebuildTableSQL(tmp, dst, nil, []string{"a`b"}); err == nil {
+		t.Error("FinishRebuildTableSQL accepted a clustering column name with a backtick")
+	}
+
 	// A trailing line comment in a DEFAULT ends at the newline.
-	got, err = r.RestoreTableSpecSQL(src, []ColumnDefinition{{Name: "a", Type: "INT64", Default: "1 --", NotNull: true}, {Name: "b", Type: "STRING"}})
+	got, err = r.RestoreTableSpecSQL(src, []ColumnDefinition{{Name: "a", Type: "INT64", Default: "1 --", NotNull: true}, {Name: "b", Type: "STRING"}}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if want := "CREATE TABLE IF NOT EXISTS `p.ds.t` (`a` INT64 DEFAULT (1 --\n) NOT NULL, `b` STRING)"; got != want {
 		t.Errorf("RestoreTableSpecSQL =\n%s\nwant\n%s", got, want)
 	}
+	got, err = r.RestoreTableSpecSQL(src, []ColumnDefinition{{Name: "a", Type: "INT64"}}, []string{"a"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := "CREATE TABLE IF NOT EXISTS `p.ds.t` (`a` INT64) CLUSTER BY `a`"; got != want {
+		t.Errorf("RestoreTableSpecSQL with clustering =\n%s\nwant\n%s", got, want)
+	}
 
 	if _, err := r.RebuildTableSQL(src, tmp, []ProjectedColumn{{Expr: "1", Name: "a`b"}}); err == nil {
 		t.Error("RebuildTableSQL accepted a column name with a backtick")
 	}
-	if _, err := r.FinishRebuildTableSQL(tmp, dst, []ColumnDefinition{{Name: "a\\b", Type: "INT64"}}); err == nil {
+	if _, err := r.FinishRebuildTableSQL(tmp, dst, []ColumnDefinition{{Name: "a\\b", Type: "INT64"}}, nil); err == nil {
 		t.Error("FinishRebuildTableSQL accepted a column name with a backslash")
 	}
-	if _, err := r.FinishRebuildTableSQL(tmp, dst, []ColumnDefinition{{Name: "a"}}); err == nil {
+	if _, err := r.FinishRebuildTableSQL(tmp, dst, []ColumnDefinition{{Name: "a"}}, nil); err == nil {
 		t.Error("FinishRebuildTableSQL accepted a column without a type")
 	}
 }
@@ -149,14 +176,14 @@ func TestCreateTableLikeSQL(t *testing.T) {
 	dst := &bigqueryv2.TableReference{ProjectId: "p", DatasetId: "ds", TableId: "t"}
 	tmp := &bigqueryv2.TableReference{ProjectId: "p", DatasetId: "ds", TableId: "tmp"}
 
-	got, err := r.CreateTableSQL(dst, []ColumnDefinition{{Name: "a", Type: "INT64", NotNull: true}, {Name: "b", Type: "STRING", Default: "'x'"}})
+	got, err := r.CreateTableSQL(dst, []ColumnDefinition{{Name: "a", Type: "INT64", NotNull: true}, {Name: "b", Type: "STRING", Default: "'x'"}}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if want := "CREATE TABLE `p.ds.t` (`a` INT64 NOT NULL, `b` STRING DEFAULT ('x'\n))"; got != want {
 		t.Errorf("CreateTableSQL =\n%s\nwant\n%s", got, want)
 	}
-	if _, err := r.CreateTableSQL(dst, nil); err == nil {
+	if _, err := r.CreateTableSQL(dst, nil, nil); err == nil {
 		t.Error("CreateTableSQL accepted a table without columns")
 	}
 

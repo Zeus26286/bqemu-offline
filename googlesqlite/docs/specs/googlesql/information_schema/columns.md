@@ -25,6 +25,9 @@ and whether the column is nullable.
 - `data_type STRING`
 - `is_nullable STRING`
 - `ordinal_position INT64`
+- `clustering_ordinal_position INT64` — the 1-indexed offset of the
+  column within the table's `CLUSTER BY` columns; `NULL` if the column
+  is not a clustering column or the table is not clustered.
 
 ## Signatures
 
