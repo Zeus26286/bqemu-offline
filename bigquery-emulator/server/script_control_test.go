@@ -118,3 +118,70 @@ func TestScriptRowCountAssert(t *testing.T) {
 		})
 	}
 }
+
+// TestScriptAssertInformationSchema runs a guard script that creates a
+// partitioned, clustered table from a source table and then asserts its
+// schema, partitioning and clustering through INFORMATION_SCHEMA.COLUMNS.
+// The first assertion compares ARRAY_AGG(... ORDER BY ...) over a UNION
+// ALL whose branch has its own MAX(...); it failed with
+// `ASSERT: near "AS": syntax error`. The script runs twice: the second
+// time CREATE TABLE IF NOT EXISTS leaves the table alone.
+func TestScriptAssertInformationSchema(t *testing.T) {
+	env := newDDLTestEnv(t)
+	const columns = "`test.dataset1.INFORMATION_SCHEMA.COLUMNS`"
+	script := func(target, clustering string) string {
+		return "CREATE TABLE IF NOT EXISTS `test.dataset1." + target + "`\n" +
+			"PARTITION BY DATE_TRUNC(run_month_date, MONTH)\n" +
+			"CLUSTER BY externalAlertId, legalEntity, country\n" +
+			"AS SELECT *, CAST(NULL AS DATE) AS run_month_date\n" +
+			"FROM `test.dataset1.ai_src` WHERE FALSE;\n" +
+			"ASSERT (\n" +
+			"  SELECT TO_JSON_STRING(ARRAY_AGG(STRUCT(column_name, data_type, is_nullable) ORDER BY ordinal_position))\n" +
+			"  FROM (\n" +
+			"    SELECT column_name, data_type, is_nullable, ordinal_position\n" +
+			"    FROM " + columns + " WHERE table_name = 'ai_src'\n" +
+			"    UNION ALL\n" +
+			"    SELECT 'run_month_date', 'DATE', 'YES', MAX(ordinal_position) + 1\n" +
+			"    FROM " + columns + " WHERE table_name = 'ai_src'\n" +
+			"  )\n" +
+			") = (\n" +
+			"  SELECT TO_JSON_STRING(ARRAY_AGG(STRUCT(column_name, data_type, is_nullable) ORDER BY ordinal_position))\n" +
+			"  FROM " + columns + " WHERE table_name = '" + target + "'\n" +
+			") AS 'Shared output schema differs from the scenario output';\n" +
+			"ASSERT (\n" +
+			"  SELECT COUNT(*) = 1 FROM " + columns + "\n" +
+			"  WHERE table_name = '" + target + "'\n" +
+			"    AND column_name = 'run_month_date' AND is_partitioning_column = 'YES'\n" +
+			") AS 'Shared output must be partitioned by run_month_date';\n" +
+			"ASSERT (\n" +
+			"  SELECT STRING_AGG(column_name, ',' ORDER BY clustering_ordinal_position)\n" +
+			"  FROM " + columns + "\n" +
+			"  WHERE table_name = '" + target + "' AND clustering_ordinal_position IS NOT NULL\n" +
+			") = '" + clustering + "'\n" +
+			"AS 'Shared output clustering differs';\n" +
+			"SELECT 'ok'"
+	}
+	for _, mode := range ddlModes {
+		suffix := strings.NewReplacer(".", "_").Replace(mode)
+		target := "ai_hist_" + suffix
+		env.mustExec(t, mode, "CREATE OR REPLACE TABLE dataset1.ai_src (externalAlertId STRING, legalEntity STRING, country STRING, amount NUMERIC)")
+		for _, run := range []string{"create", "existing"} {
+			t.Run(mode+"/"+run, func(t *testing.T) {
+				rows, err := env.readParamQuery(mode, script(target, "externalAlertId,legalEntity,country"), nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if want := [][]bigquery.Value{{"ok"}}; !reflect.DeepEqual(rows, want) {
+					t.Fatalf("got rows %v, want %v", rows, want)
+				}
+			})
+		}
+		t.Run(mode+"/clustering_differs", func(t *testing.T) {
+			const msg = "Shared output clustering differs"
+			_, err := env.readParamQuery(mode, script(target, "country"), nil)
+			if err == nil || !strings.Contains(err.Error(), msg) {
+				t.Fatalf("got error %v, want one containing %q", err, msg)
+			}
+		})
+	}
+}
