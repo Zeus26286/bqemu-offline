@@ -107,6 +107,23 @@ func nodeText(node googlesql.ASTNode, query string) (string, bool) {
 type scriptVariableRef struct {
 	name     string
 	from, to int
+	// selectColumn is set when the reference is the whole expression of
+	// a select-list item without an alias (`SELECT name`). Its column is
+	// implicitly named after the variable, which the substituted literal
+	// must keep: see replacement.
+	selectColumn bool
+}
+
+// replacement returns the text that replaces the reference: lit, the
+// value of the variable, and the variable's name as an explicit alias
+// where the reference gave its select column an implicit one. BigQuery
+// names the column of `SELECT snapshot_updated` after the variable, as
+// for a column reference; a bare `(TRUE)` would get a generated name.
+func (r scriptVariableRef) replacement(lit string) string {
+	if r.selectColumn {
+		return "(" + lit + ") AS `" + strings.NewReplacer("\\", "\\\\", "`", "\\`").Replace(r.name) + "`"
+	}
+	return "(" + lit + ")"
 }
 
 // pathHead returns the first identifier of a path expression node.
@@ -130,7 +147,26 @@ func pathHead(n googlesql.ASTNode) (*googlesql.ASTIdentifier, bool) {
 // named name (case-insensitive).
 func collectScriptVariableRefs(stmt googlesql.ASTNode, name string) []scriptVariableRef {
 	var refs []scriptVariableRef
+	// Start offsets of the single-identifier paths that are the whole
+	// expression of an unaliased select column. astWalk visits a column
+	// before its expression. Keyed by offset because the walk's node
+	// handles are not the ones Expression returns.
+	bare := map[int]bool{}
 	_ = astWalk(stmt, func(n googlesql.ASTNode) error {
+		if col, ok := n.(*googlesql.ASTSelectColumn); ok {
+			if alias, err := col.Alias(); err == nil && alias == nil {
+				if expr, err := col.Expression(); err == nil {
+					if path, ok := expr.(*googlesql.ASTPathExpression); ok {
+						if num, err := path.NumChildren(); err == nil && num == 1 {
+							if from, _, ok := nodeByteRange(path); ok {
+								bare[from] = true
+							}
+						}
+					}
+				}
+			}
+			return nil
+		}
 		ident, ok := pathHead(n)
 		if !ok {
 			return nil
@@ -143,7 +179,7 @@ func collectScriptVariableRefs(stmt googlesql.ASTNode, name string) []scriptVari
 		if !ok {
 			return nil
 		}
-		refs = append(refs, scriptVariableRef{name: got, from: from, to: to})
+		refs = append(refs, scriptVariableRef{name: got, from: from, to: to, selectColumn: bare[from]})
 		return nil
 	})
 	return refs
@@ -275,7 +311,7 @@ func (a *Analyzer) analyzeResolvingScriptVariables(conn *Conn, stmt googlesql.AS
 		if !ok || ref.to > len(text) {
 			break
 		}
-		text = text[:ref.from] + "(" + lit + ")" + text[ref.to:]
+		text = text[:ref.from] + ref.replacement(lit) + text[ref.to:]
 		parsed, cur, perr = a.parseSingleStatement(text)
 		if perr != nil {
 			return nil, origErr
@@ -335,7 +371,7 @@ func (a *Analyzer) analyzeSubstitutingAllScriptVariables(conn *Conn, stmt google
 			return nil, fmt.Errorf("script variable reference out of range")
 		}
 		lit, _ := conn.ScriptVariable(ref.name)
-		text = text[:ref.from] + "(" + lit + ")" + text[ref.to:]
+		text = text[:ref.from] + ref.replacement(lit) + text[ref.to:]
 	}
 	parsed, cur, err := a.parseSingleStatement(text)
 	if err != nil {
